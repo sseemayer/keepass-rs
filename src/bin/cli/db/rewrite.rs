@@ -1,4 +1,4 @@
-use std::{fs::File, path::PathBuf};
+use std::{fs::File, path::{Path, PathBuf}};
 
 use anyhow::Result;
 use keepass::Database;
@@ -19,6 +19,10 @@ pub fn run(args: Args) -> Result<()> {
     let mut source = File::open(args.in_kdbx)?;
     let key = args.key.key()?;
     let db = Database::open(&mut source, key.clone())?;
-    db.save(&mut File::create(args.out_kdbx)?, key)?;
+    save(&db, &args.out_kdbx, key)
+}
+
+fn save(db: &Database, out_kdbx: &Path, key: keepass::DatabaseKey) -> Result<()> {
+    db.save(&mut File::create(out_kdbx)?, key)?;
     Ok(())
 }
