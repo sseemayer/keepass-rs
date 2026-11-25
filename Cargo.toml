@@ -26,7 +26,7 @@ include = [
 utilities = ["anyhow", "clap", "rpassword", "serialization", "totp"]
 serialization = ["serde_json", "jiff/serde"]
 totp = ["base32", "sha1", "url"]
-save_kdbx4 = ["getrandom"]
+save_kdbx4 = ["getrandom", "dep:tempfile"]
 challenge_response = ["sha1", "dep:challenge_response"]
 parallel-argon2 = ["argon2/parallel"]
 _merge = []
@@ -71,6 +71,7 @@ zeroize = { version = "1", features = ["zeroize_derive"] }
 anyhow = { version = "1", optional = true }
 clap = { version = "4", optional = true, features = ["derive"] }
 rpassword = { version = "7", optional = true }
+tempfile = { version = "3", optional = true }
 
 # dependencies for serialization (enabled by "serialization" feature)
 serde_json = { version = "1", optional = true }
