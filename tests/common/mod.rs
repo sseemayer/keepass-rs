@@ -104,7 +104,7 @@ pub fn fast_argon2() -> KdfConfig {
         iterations: 1,
         memory: 64 * 1024,
         parallelism: 1,
-        version: argon2::Version::Version13,
+        version: argon2::Version::V0x13,
     }
 }
 
@@ -113,7 +113,7 @@ pub fn fast_argon2id() -> KdfConfig {
         iterations: 1,
         memory: 64 * 1024,
         parallelism: 1,
-        version: argon2::Version::Version13,
+        version: argon2::Version::V0x13,
     }
 }
 

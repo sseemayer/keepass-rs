@@ -26,7 +26,7 @@ include = [
 utilities = ["anyhow", "clap", "rpassword", "serialization", "totp"]
 serialization = ["serde_json", "chrono/serde"]
 totp = ["totp-lite", "url", "base32"]
-save_kdbx4 = ["getrandom"]
+save_kdbx4 = []
 challenge_response = ["sha1", "dep:challenge_response"]
 _merge = []
 
@@ -50,7 +50,7 @@ chrono = { version = "0.4.23", default-features = false, features = [
 ] }
 
 # cryptography
-rust-argon2 = "3.0"
+argon2 = "0.6.0"
 sha1 = { version = "0.11", optional = true }
 sha2 = "0.11"
 aes = "0.9"
@@ -67,7 +67,9 @@ uuid = { version = "1.29.3", features = ["v4", "serde"] }
 indexmap = { version = "2", features = ["serde"] }
 hex = { version = "0.4" }
 hybrid-array = "0.4"
-getrandom = { version = "0.4", features = ["std"], optional = true }
+# argon2 already depends on getrandom; keep it direct so the wasm target can
+# enable the JS backend for that transitive use as well.
+getrandom = { version = "0.4", features = ["std"] }
 zeroize = { version = "1", features = ["zeroize_derive"] }
 
 # dependencies for command-line utilities
@@ -98,10 +100,7 @@ test-with = { version = "0.17", default-features = false, features = ["executabl
 # placeholder imports, so they must NOT pull these in.
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 js-sys = "0.3"
-# For wasm32-unknown-unknown, use the JS backend of getrandom. This mirrors the
-# configuration used in the database crate and ensures that random bytes work
-# correctly in WebAssembly environments.
-getrandom = { version = "0.4", features = ["wasm_js"], optional = true }
+getrandom = { version = "0.4", features = ["wasm_js"] }
 uuid = { version = "1.18.1", features = ["js"] }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dev-dependencies]
