@@ -15,15 +15,12 @@ Examples are available in the [`examples`](./examples) directory of this reposit
 
 ### Use developer tools
 
-This crate contains several command line tools that can be enabled with the `utilities` feature flag.
-See the `[[bin]]` sections in [Cargo.toml](Cargo.toml) for a complete list.
-
-An example command line for running the `kp-dump-xml` command would be:
+The `kprs` command-line tool can be enabled with the `utilities` feature flag:
 
 ```bash
-cargo run --release --features "utilities" --bin kp-dump-xml -- path/to/database.kdbx
+cargo run --release --features utilities --bin kprs -- --help
+cargo run --release --features utilities --bin kprs -- dump path/to/database.kdbx --format xml --output output.xml
 ```
-
 
 ## Installation
 Add the following to the `dependencies` section of your `Cargo.toml`:
