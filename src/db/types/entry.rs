@@ -23,6 +23,7 @@ pub struct EntryId(Uuid);
 
 impl EntryId {
     /// Generate a new random `EntryId`.
+    #[allow(clippy::new_without_default)] // we want ID creation to be explicit
     pub fn new() -> Self {
         Self(Uuid::new_v4())
     }
