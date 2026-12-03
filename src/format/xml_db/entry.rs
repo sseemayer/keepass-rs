@@ -6,9 +6,11 @@ use thiserror::Error;
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "save_kdbx4")]
+use crate::crypt::ciphers::Cipher;
+#[cfg(feature = "save_kdbx4")]
 use crate::format::xml_db::tags::join_tags;
 use crate::{
-    crypt::{ciphers::Cipher, CryptographyError},
+    crypt::CryptographyError,
     db::{AttachmentId, Color, EntryId, EntryMut, GroupId},
     format::xml_db::{
         custom_serde::{cs_bool, cs_opt_bool, cs_opt_fromstr, cs_opt_string},
@@ -84,7 +86,6 @@ impl Entry {
         mut target: crate::db::EntryMut<'_>,
         attachments: &HashMap<crate::db::AttachmentId, crate::db::Attachment>,
         custom_icons: &HashMap<crate::db::CustomIconId, crate::db::CustomIcon>,
-        inner_decryptor: &mut dyn Cipher,
     ) -> Result<(), UnprotectError> {
         target.icon = if let Some(ci) = self.custom_icon_uuid.and_then(|ci| {
             let icon_id = crate::db::CustomIconId::from_uuid(ci.0);
@@ -106,7 +107,6 @@ impl Entry {
             let fval = field.value.value.unwrap_or_default();
             let value = if field.value.protected {
                 let fval = base64_engine::STANDARD.decode(fval)?;
-                let fval = inner_decryptor.decrypt(&fval)?;
                 let fval = String::from_utf8_lossy(&fval).to_string();
 
                 crate::db::Value::protected(fval)
@@ -139,7 +139,7 @@ impl Entry {
                 }
 
                 let historical = EntryMut::new_historical(target.database_mut(), id, Some(i));
-                e.xml_to_db_handle(historical, attachments, custom_icons, inner_decryptor)?;
+                e.xml_to_db_handle(historical, attachments, custom_icons)?;
             }
         }
 

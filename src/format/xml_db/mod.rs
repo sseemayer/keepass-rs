@@ -9,6 +9,7 @@ pub mod custom_serde;
 pub mod entry;
 pub mod group;
 pub mod meta;
+mod protected;
 pub mod tags;
 pub mod times;
 pub mod timestamp;
@@ -35,8 +36,9 @@ pub fn parse_xml(
     header_attachments: &[Value<Vec<u8>>],
     inner_decryptor: &mut dyn Cipher,
 ) -> Result<crate::db::Database, ParseXmlError> {
-    let kdbx: KeePassFile = quick_xml::de::from_reader(data)?;
-    kdbx.xml_to_db(inner_decryptor, header_attachments)
+    let data = protected::unprotect_xml(data, inner_decryptor)?;
+    let kdbx: KeePassFile = quick_xml::de::from_reader(data.as_slice())?;
+    kdbx.xml_to_db(header_attachments)
 }
 
 /// Errors that can occur during parsing of the inner XML database of a KDBX file
@@ -99,10 +101,10 @@ struct KeePassFile {
 }
 
 impl KeePassFile {
-    /// Convert from XML representation to database representation.
+    /// Convert from XML representation, with its protected values already decrypted, to database
+    /// representation.
     fn xml_to_db(
         mut self,
-        inner_decryptor: &mut dyn Cipher,
         header_attachments: &[Value<Vec<u8>>],
     ) -> Result<crate::db::Database, ParseXmlError> {
         let mut db = crate::db::Database::new_with_root_id(GroupId::from_uuid(self.root.group.uuid.0));
@@ -128,7 +130,7 @@ impl KeePassFile {
                 if attachments.contains_key(&id) {
                     return Err(ParseXmlError::DuplicateAttachmentId(binary.id));
                 }
-                let data = binary.xml_to_db(inner_decryptor)?;
+                let data = binary.xml_to_db()?;
 
                 attachments.insert(
                     id,
@@ -172,7 +174,7 @@ impl KeePassFile {
 
         self.root
             .group
-            .xml_to_db_handle(db.root_mut(), &attachments, &custom_icons, inner_decryptor)?;
+            .xml_to_db_handle(db.root_mut(), &attachments, &custom_icons)?;
 
         db.attachments = attachments;
         db.custom_icons = custom_icons;
@@ -404,6 +406,57 @@ mod tests {
         };
         assert_eq!(data(0), Some(b"header".to_vec()));
         assert_eq!(data(1), Some(b"xml".to_vec()));
+    }
+
+    /// The protected values of a file are encrypted with one key stream, in the order they have in
+    /// the document. pykeepass adds new fields to the end of `<Entry>`, after `<History>`.
+    #[test]
+    fn protected_values_are_decrypted_in_document_order() {
+        let cipher = || {
+            crate::config::InnerCipherConfig::ChaCha20
+                .get_cipher(b"key")
+                .unwrap()
+        };
+
+        let mut encryptor = cipher();
+        // decrypting and encrypting are the same for a stream cipher
+        let mut protect =
+            |value: &str| base64_engine::STANDARD.encode(encryptor.decrypt(value.as_bytes()).unwrap());
+
+        let xml = format!(
+            r#"<KeePassFile><Meta></Meta><Root><Group>
+                <UUID>tP/vJ/3uSHyomfPZ4dXVlg==</UUID><Name></Name>
+                <Entry>
+                    <UUID>AAECAwQFBgcICQoLDA0ODw==</UUID>
+                    <String><Key>PIN</Key><Value Protected="True">{}</Value></String>
+                    <History><Entry>
+                        <UUID>AAECAwQFBgcICQoLDA0ODw==</UUID>
+                        <String><Key>Password</Key><Value Protected="True">{}</Value></String>
+                    </Entry></History>
+                    <String><Key>Empty</Key><Value Protected="True"/></String>
+                    <Unknown Protected="True">{}</Unknown>
+                    <String><Key>Password</Key><Value Protected="True">{}</Value></String>
+                </Entry>
+            </Group></Root></KeePassFile>"#,
+            protect("1234"),
+            protect("old password"),
+            protect("not read"),
+            protect("new password"),
+        );
+
+        // with and without a byte order mark
+        for xml in [xml.clone(), format!("\u{feff}{xml}")] {
+            let db = parse_xml(xml.as_bytes(), &[], &mut *cipher()).unwrap();
+            let entry = db.entries.values().next().unwrap();
+
+            assert_eq!(entry.get("PIN"), Some("1234"));
+            assert_eq!(entry.get("Empty"), Some(""));
+            assert_eq!(entry.get("Password"), Some("new password"));
+            assert!(entry.fields.get("Password").unwrap().is_protected());
+
+            let old = &entry.history.as_ref().unwrap().entries[0];
+            assert_eq!(old.get("Password"), Some("old password"));
+        }
     }
 
     #[test]
