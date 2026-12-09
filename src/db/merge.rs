@@ -4,10 +4,7 @@
 //! types in this module describe what a merge changed, via the returned
 //! [`MergeLog`].
 
-use std::{
-    collections::{HashMap, HashSet},
-    ops::Deref,
-};
+use std::collections::{HashMap, HashSet};
 
 use chrono::NaiveDateTime;
 use thiserror::Error;
@@ -679,14 +676,8 @@ fn merge_entries(dest_db: &mut Database, source_db: &Database, log: &mut MergeLo
             .or(source_entry.times.location_changed);
 
         if source_last_modification > dest_last_modification {
-            // add the previous dest entry to history if it has diverged
-            if let Some(last_history_entry) = merged_history.entries.first() {
-                if have_entries_diverged(&dest_entry, last_history_entry) {
-                    let mut dest_entry_for_history = dest_entry.deref().clone();
-                    dest_entry_for_history.history = None;
-                    merged_history.add_entry(dest_entry_for_history);
-                }
-            }
+            // Preserve the replaced destination version in history.
+            insert_into_history(&mut merged_history, &dest_entry, log)?;
 
             // The source entry is more recent than the destination entry. Replace dest with source.
             dest_entry.times.last_modification = source_entry.times.last_modification;
@@ -710,31 +701,13 @@ fn merge_entries(dest_db: &mut Database, source_db: &Database, log: &mut MergeLo
                 event_type: MergeEventType::Updated,
             });
         } else {
-            // The destination entry is more recent. Keep it, but file the source's version
-            // in its history, as KeePassXC does: when both sides changed the entry, that
-            // version is the only record of the source's change.
-            let mut source_version = source_entry.clone();
-            source_version.history = None;
-            // a move files a version with the same timestamp and contents, in the old location
-            let already_filed = merged_history.entries.iter().any(|version| {
-                version.times.last_modification == source_version.times.last_modification
-                    && !have_entry_contents_diverged(version, &source_version)
-            });
-            if !already_filed {
-                let versions_before = merged_history.entries.len();
-                merged_history = merge_history(
-                    &merged_history,
-                    &History {
-                        entries: vec![source_version],
-                    },
-                    log,
-                )?;
-                if merged_history.entries.len() > versions_before {
-                    log.events.push(MergeEvent {
-                        target: MergeEventTarget::Entry(id),
-                        event_type: MergeEventType::Updated,
-                    });
-                }
+            // The destination entry is more recent. Keep it, and record the source's version in
+            // history (as KeePassXC does) so concurrent edits are not lost.
+            if insert_into_history(&mut merged_history, &source_entry, log)? {
+                log.events.push(MergeEvent {
+                    target: MergeEventTarget::Entry(id),
+                    event_type: MergeEventType::Updated,
+                });
             }
         }
 
@@ -748,6 +721,32 @@ fn merge_entries(dest_db: &mut Database, source_db: &Database, log: &mut MergeLo
     attachments.drop_unused(dest_db);
 
     Ok(())
+}
+
+/// Insert `entry` into `history` in modification-time order unless an entry with the same
+/// modification time and contents is already present (ignoring location, since a move keeps
+/// the same timestamp and contents). Returns `true` if the entry was added.
+fn insert_into_history(history: &mut History, entry: &Entry, log: &mut MergeLog) -> Result<bool, MergeError> {
+    let already_present = history.entries.iter().any(|existing| {
+        existing.times.last_modification == entry.times.last_modification
+            && !have_entry_contents_diverged(existing, entry)
+    });
+    if already_present {
+        return Ok(false);
+    }
+
+    let mut snapshot = entry.clone();
+    snapshot.history = None;
+
+    let len_before = history.entries.len();
+    *history = merge_history(
+        history,
+        &History {
+            entries: vec![snapshot],
+        },
+        log,
+    )?;
+    Ok(history.entries.len() > len_before)
 }
 
 /// Merge two histories together, returning the merged history.
@@ -3156,5 +3155,62 @@ mod merge_tests {
         ));
         assert!(destination_db.entry(ENTRY1_ID).is_some());
         assert!(!destination_db.deleted_objects.contains_key(&ENTRY1_ID.uuid()));
+    }
+
+    /// A point in time `secs` seconds from now, later than any timestamp in a database made by
+    /// `create_test_database`.
+    fn later(secs: i64) -> chrono::NaiveDateTime {
+        Times::now() + chrono::TimeDelta::seconds(secs)
+    }
+
+    /// Test that the destination's version of an entry is kept in the history when a newer
+    /// version without history replaces it.
+    #[test]
+    fn test_replaced_version_is_kept_without_history() {
+        let mut destination_db = create_test_database();
+        let mut source_db = destination_db.clone();
+
+        source_db.entry_mut(ENTRY1_ID).unwrap().edit(|e| {
+            e.set_unprotected(fields::TITLE, "changed without history");
+            e.times.last_modification = Some(later(10));
+        });
+
+        destination_db.merge(&source_db).unwrap();
+        let entry = destination_db.entry(ENTRY1_ID).unwrap();
+        assert_eq!(entry.get(fields::TITLE), Some("changed without history"));
+        let history = entry.history.clone().unwrap();
+        assert_eq!(history.entries.len(), 1);
+        assert_eq!(history.entries[0].get(fields::TITLE), Some("entry1"));
+
+        let merge_result = destination_db.merge(&source_db).unwrap();
+        assert_eq!(merge_result.events.len(), 0);
+    }
+
+    /// Test that the destination's version of an entry is filed in the history only once, in
+    /// order, when the source changed the entry more than once since.
+    #[test]
+    fn test_replaced_version_is_filed_once() {
+        let mut destination_db = create_test_database();
+        let mut source_db = destination_db.clone();
+
+        source_db
+            .entry_mut(ENTRY1_ID)
+            .unwrap()
+            .edit_tracking(|e| e.set_unprotected(fields::TITLE, "first change"));
+        source_db.entry_mut(ENTRY1_ID).unwrap().times.last_modification = Some(later(10));
+        source_db
+            .entry_mut(ENTRY1_ID)
+            .unwrap()
+            .edit_tracking(|e| e.set_unprotected(fields::TITLE, "second change"));
+        source_db.entry_mut(ENTRY1_ID).unwrap().times.last_modification = Some(later(20));
+
+        let merge_result = destination_db.merge(&source_db).unwrap();
+        assert_eq!(merge_result.events.len(), 1);
+        let entry = destination_db.entry(ENTRY1_ID).unwrap();
+        assert_eq!(entry.get(fields::TITLE), Some("second change"));
+        let history = entry.history.clone().unwrap();
+        assert_history_ordered(&history);
+        let titles: Vec<_> = history.entries.iter().map(|e| e.get(fields::TITLE)).collect();
+        assert_eq!(titles, [Some("first change"), Some("entry1")]);
     }
 }
