@@ -19,4 +19,4 @@ pub const CURRENT_TARGET_DATABASE_VERSION: DatabaseVersion =
 
 #[cfg(feature = "challenge_response")]
 pub use self::key::ChallengeResponseKey;
-pub use self::key::DatabaseKey;
+pub use self::key::{DatabaseKey, PasswordComponent};
