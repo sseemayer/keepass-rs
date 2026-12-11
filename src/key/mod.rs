@@ -3,7 +3,7 @@ use std::io::Read;
 use base64::{engine::general_purpose as base64_engine, Engine as _};
 use quick_xml::{encoding::EncodingError, events::Event, reader::Reader, XmlVersion};
 use thiserror::Error;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::crypt::calculate_sha256;
 
@@ -128,10 +128,49 @@ fn parse_keyfile(buffer: &[u8]) -> Result<KeyElement, DatabaseKeyError> {
     Ok(calculate_sha256(&[buffer]).as_slice().to_vec())
 }
 
+/// A precomputed password factor for a KeePass database key.
+///
+/// This is the SHA-256 digest of the password's UTF-8 bytes. The database's
+/// key derivation still combines this factor with any configured key file
+/// or challenge-response factor.
+///
+/// Treat the component like the original password. It can replace the
+/// password when opening a database and, if exposed, allows password guesses
+/// to be checked independently of the database's key derivation settings.
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+pub struct PasswordComponent([u8; 32]);
+
+impl PasswordComponent {
+    /// Hash the UTF-8 password bytes to derive this factor.
+    pub fn from_password(password: &str) -> Self {
+        Self(calculate_sha256(&[password.as_bytes()]).into())
+    }
+
+    /// Construct the factor from previously derived digest bytes.
+    ///
+    /// The caller is responsible for protecting any copies of `bytes`.
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// Borrow the raw password factor.
+    ///
+    /// Protect these bytes as a password credential wherever they are copied or stored.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for PasswordComponent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PasswordComponent([REDACTED])")
+    }
+}
+
 /// A KeePass key, which might consist of a password and/or a keyfile
 #[derive(Debug, Clone, Default, PartialEq, Zeroize, ZeroizeOnDrop)]
 pub struct DatabaseKey {
-    password: Option<String>,
+    password: Option<PasswordComponent>,
     keyfile: Option<Vec<u8>>,
     #[cfg(feature = "challenge_response")]
     challenge_response_key: Option<ChallengeResponseKey>,
@@ -141,16 +180,24 @@ pub struct DatabaseKey {
 
 impl DatabaseKey {
     /// Modify the database key to include a password
-    pub fn with_password(mut self, password: &str) -> Self {
-        self.password = Some(password.to_string());
+    pub fn with_password(self, password: &str) -> Self {
+        self.with_password_component(PasswordComponent::from_password(password))
+    }
+
+    /// Modify the database key to include a precomputed password factor.
+    ///
+    /// Replaces any password factor already set by this method or [Self::with_password].
+    /// Other factors, including a configured key file, continue to be used.
+    pub fn with_password_component(mut self, component: PasswordComponent) -> Self {
+        self.password = Some(component);
         self
     }
 
     /// Modify the database key to include a password, which is read from a prompt
     #[cfg(feature = "utilities")]
-    pub fn with_password_from_prompt(mut self, prompt_message: &str) -> Result<Self, std::io::Error> {
-        self.password = Some(rpassword::prompt_password(prompt_message)?);
-        Ok(self)
+    pub fn with_password_from_prompt(self, prompt_message: &str) -> Result<Self, std::io::Error> {
+        let password = Zeroizing::new(rpassword::prompt_password(prompt_message)?);
+        Ok(self.with_password(&password))
     }
 
     /// Modify the database key to include a challenge-response key, where the secret is read from
@@ -201,11 +248,11 @@ impl DatabaseKey {
         Default::default()
     }
 
-    pub(crate) fn get_key_elements(&self) -> Result<KeyElements, DatabaseKeyError> {
-        let mut out = Vec::new();
+    pub(crate) fn get_key_elements(&self) -> Result<Zeroizing<KeyElements>, DatabaseKeyError> {
+        let mut out = Zeroizing::new(Vec::new());
 
         if let Some(p) = &self.password {
-            out.push(calculate_sha256(&[p.as_bytes()]).to_vec());
+            out.push(p.as_bytes().to_vec());
         }
 
         if let Some(ref f) = self.keyfile {
@@ -274,7 +321,23 @@ pub enum DatabaseKeyError {
 #[cfg(test)]
 mod key_tests {
 
-    use super::{DatabaseKey, DatabaseKeyError};
+    use super::{DatabaseKey, DatabaseKeyError, PasswordComponent};
+
+    #[test]
+    fn precomputed_password_is_the_same_factor() -> Result<(), DatabaseKeyError> {
+        let component = PasswordComponent::from_password("påssword");
+        let key = DatabaseKey::new()
+            .with_password("old-password")
+            .with_password_component(PasswordComponent::from_bytes(*component.as_bytes()))
+            .with_keyfile(&mut "independent key file".as_bytes())?;
+        let password_key = DatabaseKey::new()
+            .with_password_component(PasswordComponent::from_password("old-password"))
+            .with_password("påssword")
+            .with_keyfile(&mut "independent key file".as_bytes())?;
+        assert_eq!(*key.get_key_elements()?, *password_key.get_key_elements()?);
+        assert_eq!(format!("{component:?}"), "PasswordComponent([REDACTED])");
+        Ok(())
+    }
 
     #[test]
     fn test_key() -> Result<(), DatabaseKeyError> {
