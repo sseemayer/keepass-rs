@@ -3,7 +3,7 @@ use std::time::{Duration, SystemTime, SystemTimeError, UNIX_EPOCH};
 use thiserror::Error;
 use totp_lite::{totp_custom, Sha1, Sha256, Sha512};
 use url::Url;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::db::Entry;
 
@@ -28,11 +28,14 @@ impl std::str::FromStr for TOTPAlgorithm {
     type Err = TOTPError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "SHA1" => Ok(TOTPAlgorithm::Sha1),
-            "SHA256" => Ok(TOTPAlgorithm::Sha256),
-            "SHA512" => Ok(TOTPAlgorithm::Sha512),
-            _ => Err(TOTPError::BadAlgorithm(s.to_string())),
+        if s.eq_ignore_ascii_case("SHA1") {
+            Ok(TOTPAlgorithm::Sha1)
+        } else if s.eq_ignore_ascii_case("SHA256") {
+            Ok(TOTPAlgorithm::Sha256)
+        } else if s.eq_ignore_ascii_case("SHA512") {
+            Ok(TOTPAlgorithm::Sha512)
+        } else {
+            Err(TOTPError::BadAlgorithm(s.to_string()))
         }
     }
 }
@@ -132,7 +135,7 @@ impl std::str::FromStr for TOTP {
         let query_pairs = parsed.query_pairs();
 
         let label: String = parsed.path().trim_start_matches("/").to_string();
-        let mut secret: Option<String> = None;
+        let mut secret: Option<Zeroizing<String>> = None;
         let mut issuer: Option<String> = None;
         let mut period: u64 = DEFAULT_PERIOD;
         let mut digits: u32 = DEFAULT_DIGITS;
@@ -141,7 +144,7 @@ impl std::str::FromStr for TOTP {
         for pair in query_pairs {
             let (k, v) = pair;
             match k.as_ref() {
-                "secret" => secret = Some(v.to_string()),
+                "secret" => secret = Some(Zeroizing::new(v.into_owned())),
                 "issuer" => issuer = Some(v.to_string()),
                 "period" => period = v.parse()?,
                 "digits" => digits = v.parse()?,
@@ -150,7 +153,10 @@ impl std::str::FromStr for TOTP {
             }
         }
 
-        let secret = secret.ok_or(TOTPError::MissingField("secret"))?;
+        let mut secret = secret.ok_or(TOTPError::MissingField("secret"))?;
+        // Base32 is case-insensitive; providers also hand out lowercase or space-grouped secrets.
+        secret.retain(|c| !c.is_whitespace());
+        secret.make_ascii_uppercase();
 
         let secret =
             base32::decode(base32::Alphabet::Rfc4648 { padding: true }, &secret).ok_or(TOTPError::Base32)?;
@@ -289,6 +295,24 @@ mod kdbx4_otp_tests {
         };
 
         assert_eq!(totp.value_at(1234).code, "806863")
+    }
+
+    #[test]
+    fn totp_lenient_secret_and_algorithm_case() -> Result<(), TOTPError> {
+        let otp =
+            "otpauth://totp/X:a?secret=jbsw%20y3dp%20ehpk%203pxp&digits=6&algorithm=sha1".parse::<TOTP>()?;
+        assert_eq!(otp.get_secret(), "JBSWY3DPEHPK3PXP");
+        assert_eq!(otp.algorithm, TOTPAlgorithm::Sha1);
+        assert_eq!(otp.value_at(1234).code, "806863");
+
+        let otp = "otpauth://totp/X:a?secret=jbsw+y3dp+ehpk+3pxp&algorithm=sha256".parse::<TOTP>()?;
+        assert_eq!(otp.get_secret(), "JBSWY3DPEHPK3PXP");
+        assert_eq!(otp.algorithm, TOTPAlgorithm::Sha256);
+
+        let otp = "otpauth://totp/X:a?secret=GEZDGNBVGY&algorithm=Sha512".parse::<TOTP>()?;
+        assert_eq!(otp.algorithm, TOTPAlgorithm::Sha512);
+
+        Ok(())
     }
 
     #[test]
