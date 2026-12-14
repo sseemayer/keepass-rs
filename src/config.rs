@@ -65,7 +65,7 @@ impl Default for DatabaseConfig {
                 iterations: 50,
                 memory: 1024 * 1024,
                 parallelism: 4,
-                version: argon2::Version::Version13,
+                version: argon2::Version::V0x13,
             },
             public_custom_data: None,
         }
@@ -291,7 +291,7 @@ fn serialize_argon2_version<S: serde::Serializer>(
     version: &argon2::Version,
     serializer: S,
 ) -> Result<<S as serde::Serializer>::Ok, <S as serde::Serializer>::Error> {
-    serializer.serialize_u32(version.as_u32())
+    serializer.serialize_u32(*version as u32)
 }
 
 impl KdfConfig {
@@ -329,12 +329,12 @@ impl KdfConfig {
                 parallelism,
                 version,
             } => Box::new(kdf::Argon2Kdf {
-                memory: *memory,
+                memory: *memory as u32,
                 salt: seed.to_vec(),
-                iterations: *iterations,
+                iterations: *iterations as u32,
                 parallelism: *parallelism,
                 version: *version,
-                variant: argon2::Variant::Argon2d,
+                algorithm: argon2::Algorithm::Argon2d,
             }),
             KdfConfig::Argon2id {
                 memory,
@@ -342,12 +342,12 @@ impl KdfConfig {
                 parallelism,
                 version,
             } => Box::new(kdf::Argon2Kdf {
-                memory: *memory,
+                memory: *memory as u32,
                 salt: seed.to_vec(),
-                iterations: *iterations,
+                iterations: *iterations as u32,
                 parallelism: *parallelism,
                 version: *version,
-                variant: argon2::Variant::Argon2id,
+                algorithm: argon2::Algorithm::Argon2id,
             }),
         }
     }
@@ -374,7 +374,7 @@ impl KdfConfig {
                 vd.set(KDF_SALT, seed.to_vec());
                 vd.set(KDF_ITERATIONS, *iterations);
                 vd.set(KDF_PARALLELISM, *parallelism);
-                vd.set(KDF_VERSION, version.as_u32());
+                vd.set(KDF_VERSION, *version as u32);
             }
             KdfConfig::Argon2id {
                 memory,
@@ -387,7 +387,7 @@ impl KdfConfig {
                 vd.set(KDF_SALT, seed.to_vec());
                 vd.set(KDF_ITERATIONS, *iterations);
                 vd.set(KDF_PARALLELISM, *parallelism);
-                vd.set(KDF_VERSION, version.as_u32());
+                vd.set(KDF_VERSION, *version as u32);
             }
         }
 
@@ -414,8 +414,8 @@ impl TryFrom<VariantDictionary> for (KdfConfig, Vec<u8>) {
             let version: u32 = *vd.get_typed(KDF_VERSION)?;
 
             let version = match version {
-                0x10 => argon2::Version::Version10,
-                0x13 => argon2::Version::Version13,
+                0x10 => argon2::Version::V0x10,
+                0x13 => argon2::Version::V0x13,
                 _ => return Err(KdfConfigError::InvalidKDFVersion { version }),
             };
 
@@ -436,8 +436,8 @@ impl TryFrom<VariantDictionary> for (KdfConfig, Vec<u8>) {
             let version: u32 = *vd.get_typed(KDF_VERSION)?;
 
             let version = match version {
-                0x10 => argon2::Version::Version10,
-                0x13 => argon2::Version::Version13,
+                0x10 => argon2::Version::V0x10,
+                0x13 => argon2::Version::V0x13,
                 _ => return Err(KdfConfigError::InvalidKDFVersion { version }),
             };
 
