@@ -31,11 +31,57 @@ use crate::{
 #[cfg(feature = "save_kdbx4")]
 use crate::{crypt::CryptographyError, db::DatabaseSaveError};
 
+/// Maximum allowed XML element nesting depth in a KDBX inner XML document.
+const MAX_XML_DEPTH: usize = 128;
+
+/// Maximum allowed `<Group>` nesting depth in a KDBX inner XML document.
+pub(crate) const MAX_GROUP_DEPTH: usize = 64;
+
+/// Maximum cumulative decoded bytes across `<Meta><Binaries><Binary>` attachments.
+const MAX_TOTAL_XML_BINARIES_BYTES: usize = crate::compression::MAX_DECOMPRESSED_BYTES;
+
+/// Streaming pre-check over raw inner XML to reject DOCTYPE declarations and excessive nesting
+/// depth before invoking recursive serde XML deserialization.
+fn validate_xml_limits(xml: &[u8]) -> Result<(), ParseXmlError> {
+    let mut reader = quick_xml::Reader::from_reader(xml);
+    let mut depth: usize = 0;
+    let mut group_depth: usize = 0;
+    loop {
+        match reader.read_event().map_err(quick_xml::DeError::from)? {
+            quick_xml::events::Event::DocType(_) => {
+                return Err(ParseXmlError::DocTypeNotAllowed);
+            }
+            quick_xml::events::Event::Start(e) => {
+                depth = depth.saturating_add(1);
+                if depth > MAX_XML_DEPTH {
+                    return Err(ParseXmlError::MaxDepthExceeded(MAX_XML_DEPTH));
+                }
+                if e.name().as_ref() == "Group" {
+                    group_depth = group_depth.saturating_add(1);
+                    if group_depth > MAX_GROUP_DEPTH {
+                        return Err(ParseXmlError::MaxDepthExceeded(MAX_GROUP_DEPTH));
+                    }
+                }
+            }
+            quick_xml::events::Event::End(e) => {
+                depth = depth.saturating_sub(1);
+                if e.name().as_ref() == "Group" {
+                    group_depth = group_depth.saturating_sub(1);
+                }
+            }
+            quick_xml::events::Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 pub fn parse_xml(
     data: &[u8],
     header_attachments: &[Value<Vec<u8>>],
     inner_decryptor: &mut dyn Cipher,
 ) -> Result<crate::db::Database, ParseXmlError> {
+    validate_xml_limits(data)?;
     let data = protected::unprotect_xml(data, inner_decryptor)?;
     let kdbx: KeePassFile = quick_xml::de::from_reader(data.as_slice())?;
     kdbx.xml_to_db(header_attachments)
@@ -58,6 +104,18 @@ pub enum ParseXmlError {
     /// `Meta/Binaries`.
     #[error("Attachment ID {0} is used more than once")]
     DuplicateAttachmentId(usize),
+
+    /// Inner XML exceeded the maximum allowed element or group nesting depth.
+    #[error("Inner XML nesting depth exceeded maximum of {0}")]
+    MaxDepthExceeded(usize),
+
+    /// Inner XML contained a disallowed `<!DOCTYPE>` declaration.
+    #[error("DOCTYPE declarations are not allowed in KDBX inner XML")]
+    DocTypeNotAllowed,
+
+    /// Cumulative decoded XML attachments exceeded the maximum allowed size.
+    #[error("Inner XML attachment data exceeded maximum allowed size")]
+    PayloadTooLarge,
 }
 
 #[cfg(feature = "save_kdbx4")]
@@ -123,6 +181,7 @@ impl KeePassFile {
 
         // convert XML attachments (KDBX3-style) to database attachments
         if let Some(binaries) = self.meta.binaries.take() {
+            let mut total_binary_bytes: usize = 0;
             for binary in binaries.binaries {
                 // Entries point at the pool by the ID attribute (`<Value Ref="N"/>`),
                 // so the attachment has to keep that ID.
@@ -130,7 +189,13 @@ impl KeePassFile {
                 if attachments.contains_key(&id) {
                     return Err(ParseXmlError::DuplicateAttachmentId(binary.id));
                 }
-                let data = binary.xml_to_db()?;
+                let remaining = MAX_TOTAL_XML_BINARIES_BYTES.saturating_sub(total_binary_bytes);
+                let data = binary.xml_to_db(remaining)?;
+                let decoded_len = data.get().len();
+                total_binary_bytes = total_binary_bytes.saturating_add(decoded_len);
+                if total_binary_bytes > MAX_TOTAL_XML_BINARIES_BYTES {
+                    return Err(ParseXmlError::PayloadTooLarge);
+                }
 
                 attachments.insert(
                     id,
@@ -174,7 +239,7 @@ impl KeePassFile {
 
         self.root
             .group
-            .xml_to_db_handle(db.root_mut(), &attachments, &custom_icons)?;
+            .xml_to_db_handle(db.root_mut(), &attachments, &custom_icons, 0)?;
 
         db.attachments = attachments;
         db.custom_icons = custom_icons;
@@ -489,5 +554,24 @@ mod tests {
         let kdbx = KeePassFile::db_to_xml(&db, &mut *cipher).unwrap();
         let xml = quick_xml::se::to_string_with_root("DeletedObjects", &kdbx.root.deleted_objects).unwrap();
         assert!(xml.contains("<DeletionTime>io8Y4g4AAAA=</DeletionTime>"));
+    }
+
+    #[test]
+    fn rejects_deeply_nested_groups_and_doctype_without_stack_overflow() {
+        let mut deep_xml = String::from("<KeePassFile><Meta/><Root>");
+        for _ in 0..5000 {
+            deep_xml.push_str("<Group><UUID>AAAAAAAAAAAAAAAAAAAAAA==</UUID><Name>G</Name>");
+        }
+        for _ in 0..5000 {
+            deep_xml.push_str("</Group>");
+        }
+        deep_xml.push_str("</Root></KeePassFile>");
+        let mut cipher = crate::config::InnerCipherConfig::Plain.get_cipher(&[]).unwrap();
+        let err = parse_xml(deep_xml.as_bytes(), &[], &mut *cipher);
+        assert!(matches!(err, Err(ParseXmlError::MaxDepthExceeded(_))));
+
+        let doctype_xml = b"<!DOCTYPE foo><KeePassFile><Meta/><Root><Group><UUID>AAAAAAAAAAAAAAAAAAAAAA==</UUID><Name>R</Name></Group></Root></KeePassFile>";
+        let err_dt = parse_xml(doctype_xml, &[], &mut *cipher);
+        assert!(matches!(err_dt, Err(ParseXmlError::DocTypeNotAllowed)));
     }
 }
