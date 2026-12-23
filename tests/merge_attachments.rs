@@ -4,8 +4,8 @@
 
 mod common;
 
-use chrono::Duration;
 use common::combo_by_label;
+use jiff::SignedDuration;
 use keepass::db::{Database, EntryId, EntryRef, Times, Value};
 
 fn data(entry: &EntryRef<'_>, name: &str) -> Option<Vec<u8>> {
@@ -21,7 +21,7 @@ fn reopen(db: &Database) -> Database {
 /// Push an entry's modification time forward, as an edit made later would.
 fn touch(db: &mut Database, id: EntryId, seconds: i64) {
     let mut entry = db.entry_mut(id).unwrap();
-    entry.times.last_modification = Some(Times::now() + Duration::seconds(seconds));
+    entry.times.last_modification = Some(Times::now() + SignedDuration::from_secs(seconds));
 }
 
 /// A saved database with one entry holding `key.bin`.
