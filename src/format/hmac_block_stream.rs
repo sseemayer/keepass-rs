@@ -18,12 +18,13 @@ pub(crate) fn read_hmac_block_stream(
     let mut block_index: u64 = 0;
 
     while pos < data.len() {
-        let hmac = data.get(pos..(pos + 32)).ok_or(BlockStreamError::Eof)?;
-        let size_bytes = data.get((pos + 32)..(pos + 36)).ok_or(BlockStreamError::Eof)?;
+        let hmac_end = pos.checked_add(32).ok_or(BlockStreamError::Eof)?;
+        let size_end = pos.checked_add(36).ok_or(BlockStreamError::Eof)?;
+        let hmac = data.get(pos..hmac_end).ok_or(BlockStreamError::Eof)?;
+        let size_bytes = data.get(hmac_end..size_end).ok_or(BlockStreamError::Eof)?;
         let size = LittleEndian::read_u32(size_bytes) as usize;
-        let block = data
-            .get((pos + 36)..(pos + 36 + size))
-            .ok_or(BlockStreamError::Eof)?;
+        let block_end = size_end.checked_add(size).ok_or(BlockStreamError::Eof)?;
+        let block = data.get(size_end..block_end).ok_or(BlockStreamError::Eof)?;
 
         // verify block hmac
         let hmac_block_key = get_hmac_block_key(block_index, key);
@@ -39,7 +40,7 @@ pub(crate) fn read_hmac_block_stream(
             return Err(BlockStreamError::BlockHashMismatch { block_index });
         }
 
-        pos += 36 + size;
+        pos = block_end;
         block_index += 1;
 
         if size == 0 {

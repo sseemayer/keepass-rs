@@ -172,17 +172,22 @@ fn parse_outer_header(data: &[u8]) -> Result<(KDBX4OuterHeader, usize), Kdbx4Out
         // )
 
         let entry_type = data.get(pos).ok_or(Kdbx4OuterHeaderError::UnexpectedEof)?;
+        let len_start = pos.checked_add(1).ok_or(Kdbx4OuterHeaderError::UnexpectedEof)?;
+        let buf_start = pos.checked_add(5).ok_or(Kdbx4OuterHeaderError::UnexpectedEof)?;
         let entry_length = data
-            .get(pos + 1..(pos + 5))
+            .get(len_start..buf_start)
             .ok_or(Kdbx4OuterHeaderError::UnexpectedEof)?;
 
         let entry_length: usize = LittleEndian::read_u32(entry_length) as usize;
-
-        let entry_buffer = data
-            .get((pos + 5)..(pos + 5 + entry_length))
+        let buf_end = buf_start
+            .checked_add(entry_length)
             .ok_or(Kdbx4OuterHeaderError::UnexpectedEof)?;
 
-        pos += 5 + entry_length;
+        let entry_buffer = data
+            .get(buf_start..buf_end)
+            .ok_or(Kdbx4OuterHeaderError::UnexpectedEof)?;
+
+        pos = buf_end;
 
         match *entry_type {
             HEADER_END => {
@@ -196,6 +201,9 @@ fn parse_outer_header(data: &[u8]) -> Result<(KDBX4OuterHeader, usize), Kdbx4Out
             }
 
             HEADER_COMPRESSION_ID => {
+                if entry_buffer.len() != 4 {
+                    return Err(Kdbx4OuterHeaderError::InvalidEntry(*entry_type));
+                }
                 compression_config = Some(CompressionConfig::try_from(LittleEndian::read_u32(entry_buffer))?);
             }
 
@@ -204,6 +212,9 @@ fn parse_outer_header(data: &[u8]) -> Result<(KDBX4OuterHeader, usize), Kdbx4Out
             HEADER_ENCRYPTION_IV => outer_iv = Some(entry_buffer.to_vec()),
 
             HEADER_KDF_PARAMS => {
+                if kdf_config.is_some() {
+                    return Err(Kdbx4OuterHeaderError::InvalidEntry(*entry_type));
+                }
                 let vd =
                     VariantDictionary::parse(entry_buffer).map_err(Kdbx4OuterHeaderError::ParseKdfConfig)?;
 
@@ -300,22 +311,30 @@ fn parse_inner_header(
 
     loop {
         let entry_type = *data.get(pos).ok_or(Kdbx4InnerHeaderError::UnexpectedEof)?;
+        let len_start = pos.checked_add(1).ok_or(Kdbx4InnerHeaderError::UnexpectedEof)?;
+        let buf_start = pos.checked_add(5).ok_or(Kdbx4InnerHeaderError::UnexpectedEof)?;
 
         let entry_length = data
-            .get(pos + 1..(pos + 5))
+            .get(len_start..buf_start)
             .ok_or(Kdbx4InnerHeaderError::UnexpectedEof)?;
         let entry_length: usize = LittleEndian::read_u32(entry_length) as usize;
-
-        let entry_buffer = data
-            .get((pos + 5)..(pos + 5 + entry_length))
+        let buf_end = buf_start
+            .checked_add(entry_length)
             .ok_or(Kdbx4InnerHeaderError::UnexpectedEof)?;
 
-        pos += 5 + entry_length;
+        let entry_buffer = data
+            .get(buf_start..buf_end)
+            .ok_or(Kdbx4InnerHeaderError::UnexpectedEof)?;
+
+        pos = buf_end;
 
         match entry_type {
             INNER_HEADER_END => break,
 
             INNER_HEADER_RANDOM_STREAM_ID => {
+                if entry_buffer.len() != 4 {
+                    return Err(Kdbx4InnerHeaderError::InvalidEntry(entry_type));
+                }
                 inner_random_stream = Some(InnerCipherConfig::try_from(LittleEndian::read_u32(entry_buffer))?);
             }
 
@@ -407,4 +426,26 @@ pub enum Kdbx4OpenError {
     /// Errors related to the HMAC-verified block stream of the KDBX4 file
     #[error(transparent)]
     BlockStream(#[from] hmac_block_stream::BlockStreamError),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_short_inner_header_random_stream_id_without_panic() {
+        // INNER_HEADER_RANDOM_STREAM_ID (0x01) with length 2 (< 4) followed by INNER_HEADER_END
+        let malformed = [0x01u8, 2, 0, 0, 0, 0x03, 0x00, 0x00, 0, 0, 0, 0];
+        let res = parse_inner_header(&malformed);
+        assert!(matches!(res, Err(Kdbx4InnerHeaderError::InvalidEntry(0x01))));
+    }
+
+    #[test]
+    fn rejects_short_outer_header_compression_id_without_panic() {
+        // 12-byte KDBX4 magic/version + HEADER_COMPRESSION_ID (0x03) with length 1 (< 4) + END
+        let mut malformed = vec![0u8; 12];
+        malformed.extend_from_slice(&[0x03, 1, 0, 0, 0, 0x01, 0x00, 0, 0, 0, 0]);
+        let res = parse_outer_header(&malformed);
+        assert!(matches!(res, Err(Kdbx4OuterHeaderError::InvalidEntry(0x03))));
+    }
 }
