@@ -7,7 +7,6 @@ categories = ["parser-implementations", "security"]
 edition = "2018"
 rust-version = "1.89"
 
-homepage = "https://github.com/sseemayer/keepass-rs"
 repository = "https://github.com/sseemayer/keepass-rs"
 documentation = "https://docs.rs/keepass"
 
@@ -29,9 +28,10 @@ serialization = ["serde_json", "chrono/serde"]
 totp = ["totp-lite", "url", "base32"]
 save_kdbx4 = []
 challenge_response = ["sha1", "dep:challenge_response"]
+parallel-argon2 = ["argon2/parallel"]
 _merge = []
 
-default = []
+default = ["parallel-argon2"]
 
 [dependencies]
 thiserror = "2"
@@ -51,11 +51,10 @@ chrono = { version = "0.4.23", default-features = false, features = [
 ] }
 
 # cryptography
-rust-argon2 = "3.0"
+argon2 = "0.6.0"
 sha1 = { version = "0.11", optional = true }
 sha2 = "0.11"
 aes = "0.9"
-block-modes = "0.9"
 hmac = "0.13"
 salsa20 = "0.11"
 chacha20 = "0.10"
@@ -65,10 +64,12 @@ cbc = "0.2"
 
 challenge_response = { version = "0.5", optional = true, default-features = false, features = ["nusb"] }
 
-uuid = { version = "1.18.1", features = ["v4", "serde"] }
+uuid = { version = "1.29.3", features = ["v4", "serde"] }
 indexmap = { version = "2", features = ["serde"] }
 hex = { version = "0.4" }
 hybrid-array = "0.4"
+# argon2 already depends on getrandom; keep it direct so the wasm target can
+# enable the JS backend for that transitive use as well.
 getrandom = { version = "0.4", features = ["std"] }
 zeroize = { version = "1", features = ["zeroize_derive"] }
 
@@ -100,9 +101,6 @@ test-with = { version = "0.17", default-features = false, features = ["executabl
 # placeholder imports, so they must NOT pull these in.
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 js-sys = "0.3"
-# For wasm32-unknown-unknown, use the JS backend of getrandom. This mirrors the
-# configuration used in the database crate and ensures that random bytes work
-# correctly in WebAssembly environments.
 getrandom = { version = "0.4", features = ["wasm_js"] }
 uuid = { version = "1.18.1", features = ["js"] }
 

@@ -24,7 +24,7 @@ fn fast_kdbx41_config() -> DatabaseConfig {
         iterations: 1,
         memory: 64 * 1024,
         parallelism: 1,
-        version: argon2::Version::Version13,
+        version: argon2::Version::V0x13,
     };
     cfg
 }
