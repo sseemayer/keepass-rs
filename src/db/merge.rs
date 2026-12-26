@@ -88,6 +88,15 @@ pub enum MergeError {
     /// A group could not be moved to its merged location.
     #[error(transparent)]
     MoveGroupError(#[from] MoveGroupError),
+
+    /// The two databases have different root groups, so they are not versions of the same database.
+    #[error("Cannot merge unrelated databases: destination root group {destination_root} differs from source root group {source_root}.")]
+    UnrelatedDatabases {
+        /// The ID of the destination database's root group.
+        destination_root: GroupId,
+        /// The ID of the source database's root group.
+        source_root: GroupId,
+    },
 }
 
 /// Record of everything a merge changed, returned by [`Database::merge`].
@@ -103,7 +112,19 @@ impl Database {
     /// Merge a database with another version of the same database, applying the changes to self.
     ///
     /// This function will use the UUIDs to detect what entries and groups are the same.
+    ///
+    /// Returns [`MergeError::UnrelatedDatabases`] without changing self if the two databases have
+    /// different root groups.
     pub fn merge(&mut self, other: &Database) -> Result<MergeLog, MergeError> {
+        let destination_root = self.root().id();
+        let source_root = other.root().id();
+        if destination_root != source_root {
+            return Err(MergeError::UnrelatedDatabases {
+                destination_root,
+                source_root,
+            });
+        }
+
         let mut log = MergeLog::default();
         merge_icons(self, other, &mut log)?;
         merge_groups(self, other, &mut log)?;
@@ -1167,7 +1188,7 @@ fn have_entry_contents_diverged(a: &Entry, b: &Entry) -> bool {
 mod merge_tests {
     use uuid::uuid;
 
-    use super::{MergeEventTarget, MergeEventType, MergeLog, MetaField};
+    use super::{MergeError, MergeEventTarget, MergeEventType, MergeLog, MetaField};
     use crate::db::{fields, CustomDataItem, CustomDataValue, EntryId, GroupId, History, Times};
     use crate::Database;
 
@@ -3212,5 +3233,26 @@ mod merge_tests {
         assert_history_ordered(&history);
         let titles: Vec<_> = history.entries.iter().map(|e| e.get(fields::TITLE)).collect();
         assert_eq!(titles, [Some("first change"), Some("entry1")]);
+    }
+
+    #[test]
+    fn test_unrelated_databases() {
+        let mut destination_db = Database::new();
+        let mut source_db = Database::new();
+        source_db
+            .root_mut()
+            .add_entry()
+            .track_changes()
+            .set_icon_custom_new(vec![1, 2, 3, 4]);
+        let destination_before = destination_db.clone();
+
+        let merge_result = destination_db.merge(&source_db);
+
+        assert!(matches!(
+            merge_result,
+            Err(MergeError::UnrelatedDatabases { destination_root, source_root })
+                if destination_root == destination_db.root().id() && source_root == source_db.root().id()
+        ));
+        assert_eq!(destination_db, destination_before);
     }
 }
