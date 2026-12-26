@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use chrono::NaiveDateTime;
+use jiff::civil::DateTime;
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -83,7 +83,7 @@ pub struct MergeEvent {
 pub enum MergeError {
     /// An entry has two history items sharing the same timestamp, so their order is ambiguous.
     #[error("Found history entries with the same timestamp ({0}) for entry {1}.")]
-    DuplicateHistoryEntries(NaiveDateTime, EntryId),
+    DuplicateHistoryEntries(DateTime, EntryId),
 
     /// A group could not be moved to its merged location.
     #[error(transparent)]
@@ -136,7 +136,7 @@ impl Database {
 }
 
 /// Get the last update time (modification or location change) of a group, considering its entries and subgroups.
-fn get_last_update(group: GroupRef<'_>) -> Option<NaiveDateTime> {
+fn get_last_update(group: GroupRef<'_>) -> Option<DateTime> {
     let last_update = group.times.last_modification.or(group.times.location_changed);
 
     group
@@ -1134,7 +1134,7 @@ fn merge_deleted_objects(dest_db: &mut Database, source_db: &Database, log: &mut
 }
 
 /// Whether deletion time `a` is known and earlier than `b`, or `b` is unknown.
-fn is_earlier(a: Option<NaiveDateTime>, b: Option<NaiveDateTime>) -> bool {
+fn is_earlier(a: Option<DateTime>, b: Option<DateTime>) -> bool {
     match (a, b) {
         (Some(a), Some(b)) => a < b,
         (Some(_), None) => true,
@@ -1186,6 +1186,7 @@ fn have_entry_contents_diverged(a: &Entry, b: &Entry) -> bool {
 #[allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used)]
 #[cfg(test)]
 mod merge_tests {
+    use jiff::civil::DateTime;
     use uuid::uuid;
 
     use super::{MergeError, MergeEventTarget, MergeEventType, MergeLog, MetaField};
@@ -1251,7 +1252,7 @@ mod merge_tests {
     }
 
     fn assert_history_ordered(history: &History) {
-        let mut last_modification_time: Option<&chrono::NaiveDateTime> = None;
+        let mut last_modification_time: Option<&DateTime> = None;
         for entry in &history.entries {
             if last_modification_time.is_none() {
                 last_modification_time = entry.times.last_modification.as_ref();
@@ -2916,8 +2917,8 @@ mod merge_tests {
     }
 
     /// A fixed point in time, `secs` seconds after the epoch.
-    fn at(secs: i64) -> chrono::NaiveDateTime {
-        chrono::DateTime::from_timestamp(secs, 0).unwrap().naive_utc()
+    fn at(secs: i64) -> DateTime {
+        Times::epoch() + jiff::SignedDuration::from_secs(secs)
     }
 
     fn meta_events(log: &MergeLog) -> Vec<MetaField> {
@@ -2930,7 +2931,7 @@ mod merge_tests {
             .collect()
     }
 
-    fn custom_data_item(value: &str, last_modification_time: Option<chrono::NaiveDateTime>) -> CustomDataItem {
+    fn custom_data_item(value: &str, last_modification_time: Option<DateTime>) -> CustomDataItem {
         CustomDataItem {
             value: Some(CustomDataValue::String(value.to_string())),
             last_modification_time,
@@ -3180,8 +3181,8 @@ mod merge_tests {
 
     /// A point in time `secs` seconds from now, later than any timestamp in a database made by
     /// `create_test_database`.
-    fn later(secs: i64) -> chrono::NaiveDateTime {
-        Times::now() + chrono::TimeDelta::seconds(secs)
+    fn later(secs: i64) -> DateTime {
+        Times::now() + jiff::SignedDuration::from_secs(secs)
     }
 
     /// Test that the destination's version of an entry is kept in the history when a newer
