@@ -424,6 +424,40 @@ mod file_read_tests {
         Ok(())
     }
 
+    /// Written by pykeepass 4.2.0. Changing a field after `save_history()` makes pykeepass move it
+    /// to the end of `<Entry>`, after `<History>`, so the protected values are no longer in the
+    /// order of the fields an entry reads first.
+    #[test]
+    fn open_kdbx4_written_by_pykeepass_with_fields_after_history() -> Result<(), DatabaseOpenError> {
+        let path = Path::new("tests/resources/test_db_kdbx4_pykeepass_fields_after_history.kdbx");
+
+        let db = Database::open(
+            &mut File::open(path)?,
+            DatabaseKey::new().with_password("demopass"),
+        )?;
+
+        let root = db.root();
+        let group = root.groups().find(|g| g.name == "pykeepass").unwrap();
+        let entry = |title| group.entries().find(|e| e.get_title() == Some(title)).unwrap();
+
+        let changed = entry("Changed entry");
+        assert_eq!(changed.get_username(), Some("user"));
+        assert_eq!(changed.get_password(), Some("second password"));
+        assert_eq!(changed.get("PIN"), Some("1234"));
+        assert_eq!(changed.get("Recovery code"), Some("abcd-efgh"));
+
+        let old = &changed.history.as_ref().unwrap().get_entries()[0];
+        assert_eq!(old.get_password(), Some("first password"));
+        assert_eq!(old.get("PIN"), Some("1234"));
+        assert_eq!(old.get("Recovery code"), None);
+
+        let other = entry("Other entry");
+        assert_eq!(other.get_username(), Some("other user"));
+        assert_eq!(other.get_password(), Some("other password"));
+
+        Ok(())
+    }
+
     #[test]
     #[cfg(feature = "challenge_response")]
     fn open_kdbx4_with_challenge_response_key() -> Result<(), DatabaseOpenError> {
