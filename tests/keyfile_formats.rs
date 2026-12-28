@@ -7,8 +7,11 @@ mod common;
 
 use std::io::Cursor;
 
-use common::{baseline_combo, KeyfileKind};
-use keepass::{Database, DatabaseKey};
+use common::{baseline_combo, fast_combo, KeyfileKind, DEMO_PASSWORD};
+use keepass::{
+    error::{DatabaseKeyError, DatabaseOpenError},
+    Database, DatabaseKey, PasswordComponent,
+};
 
 fn drive(kind: KeyfileKind, label: &str) {
     let combo = baseline_combo();
@@ -80,4 +83,39 @@ fn keyfile_empty_is_consistent() {
     let parsed = Database::open(&mut saved.as_slice(), reopen).expect("empty keyfile reopens");
     assert_eq!(parsed.root().entries().count(), 1);
     assert_eq!(parsed.root().groups().count(), 0);
+}
+
+#[test]
+fn precomputed_password_round_trip_with_keyfile() {
+    let db = fast_combo().minimal_database();
+    let keyfile = [0x42; 32];
+    let component = PasswordComponent::from_password(DEMO_PASSWORD);
+    let password_key = || {
+        DatabaseKey::new()
+            .with_password(DEMO_PASSWORD)
+            .with_keyfile(&mut keyfile.as_slice())
+            .expect("password and keyfile")
+    };
+    let component_key = || {
+        DatabaseKey::new()
+            .with_password_component(PasswordComponent::from_bytes(*component.as_bytes()))
+            .with_keyfile(&mut keyfile.as_slice())
+            .expect("precomputed password and keyfile")
+    };
+
+    let saved_with_password = common::save_to_vec(&db, password_key());
+    let opened = Database::open(&mut saved_with_password.as_slice(), component_key())
+        .expect("reopen with precomputed password and keyfile");
+    assert_eq!(opened, db);
+
+    let missing_keyfile = DatabaseKey::new().with_password_component(component.clone());
+    assert!(matches!(
+        Database::open(&mut saved_with_password.as_slice(), missing_keyfile),
+        Err(DatabaseOpenError::Key(DatabaseKeyError::IncorrectKey))
+    ));
+
+    let saved_with_component = common::save_to_vec(&db, component_key());
+    let opened = Database::open(&mut saved_with_component.as_slice(), password_key())
+        .expect("reopen with password and keyfile");
+    assert_eq!(opened, db);
 }
