@@ -1,6 +1,6 @@
 use crate::{
     config::{CompressionConfig, DatabaseConfig, InnerCipherConfig, KdfConfig, OuterCipherConfig},
-    crypt::calculate_sha256,
+    crypt::{calculate_sha256, CryptographyError},
     db::{fields, Database, DatabaseFormatError, DatabaseOpenError, GroupId, Value},
     format::DatabaseVersion,
     key::{DatabaseKey, DatabaseKeyError},
@@ -434,21 +434,19 @@ pub(crate) fn parse_kdb(data: &[u8], db_key: &DatabaseKey) -> Result<Database, D
 
     // Decrypt payload
     #[allow(clippy::expect_used)] // master key is fixed-length, should never fail
-    let payload_padded = outer_cipher_config
+    let payload = outer_cipher_config
         .get_cipher(&master_key, header.encryption_iv.as_ref())
         .expect("Database key correctly derived")
-        .decrypt(payload_encrypted)?;
-
-    let padlen = payload_padded
-        .last()
-        .copied()
-        .ok_or(DatabaseOpenError::UnexpectedEof)? as usize;
-    let payload = payload_padded
-        .get(..payload_padded.len() - padlen)
-        .ok_or(DatabaseOpenError::UnexpectedEof)?;
+        .decrypt(payload_encrypted)
+        .map_err(|e| match e {
+            // The hash of the contents is the only check of the key, so invalid padding cannot be told apart
+            // from a wrong key.
+            CryptographyError::InvalidPadding(_) => DatabaseOpenError::Key(DatabaseKeyError::IncorrectKey),
+            e => e.into(),
+        })?;
 
     // Check if we decrypted correctly
-    let hash = calculate_sha256(&[payload]);
+    let hash = calculate_sha256(&[&payload]);
     if header.contents_hash != hash.as_slice() {
         return Err(DatabaseOpenError::Key(DatabaseKeyError::IncorrectKey));
     }
@@ -465,7 +463,7 @@ pub(crate) fn parse_kdb(data: &[u8], db_key: &DatabaseKey) -> Result<Database, D
     let mut db = Database::with_data(config, GroupId::new());
     db.root_mut().name = String::from("Root");
 
-    let mut pos = payload;
+    let mut pos = payload.as_slice();
 
     let gid_map = parse_groups(&mut db, header.num_groups, &mut pos)?;
     parse_entries(&mut db, gid_map, header.num_entries, &mut pos)?;
