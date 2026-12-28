@@ -3,7 +3,11 @@ use std::convert::TryInto;
 use aes::Aes256;
 #[cfg(feature = "save_kdbx4")]
 use cipher::BlockModeEncrypt;
-use cipher::{block_padding::Pkcs7, BlockModeDecrypt};
+use cipher::{
+    block_padding::{NoPadding, Padding, Pkcs7},
+    typenum::U16,
+    BlockModeDecrypt,
+};
 use hybrid_array::Array as GenericArray;
 use salsa20::{
     cipher::{KeyIvInit, StreamCipher},
@@ -15,7 +19,21 @@ use crate::crypt::{calculate_sha256, CryptographyError};
 pub(crate) trait Cipher {
     #[cfg(feature = "save_kdbx4")]
     fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, CryptographyError>;
-    fn decrypt(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, CryptographyError>;
+
+    /// Decrypt the data and remove its padding, if the cipher uses any.
+    fn decrypt(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, CryptographyError> {
+        let mut plaintext = self.decrypt_keep_padding(ciphertext)?;
+        self.remove_padding(&mut plaintext)?;
+        Ok(plaintext)
+    }
+
+    /// Decrypt the data without checking or removing its padding.
+    fn decrypt_keep_padding(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, CryptographyError>;
+
+    /// Check and remove the padding of decrypted data. Does nothing for stream ciphers, which use none.
+    fn remove_padding(&self, _plaintext: &mut Vec<u8>) -> Result<(), CryptographyError> {
+        Ok(())
+    }
 
     #[cfg(feature = "save_kdbx4")]
     /// The number of bytes expected by the cipher as an initialization vector.
@@ -28,6 +46,14 @@ pub(crate) trait Cipher {
     fn key_size() -> usize
     where
         Self: Sized;
+}
+
+/// Check and remove the PKCS#7 padding of data decrypted with a cipher that has 16-byte blocks.
+fn remove_pkcs7_padding(plaintext: &mut Vec<u8>) -> Result<(), CryptographyError> {
+    let (blocks, _) = GenericArray::<u8, U16>::slice_as_chunks(plaintext);
+    let len = Pkcs7::unpad_blocks(blocks)?.len();
+    plaintext.truncate(len);
+    Ok(())
 }
 
 #[cfg(feature = "save_kdbx4")]
@@ -56,16 +82,15 @@ impl Cipher for AES256Cipher {
 
         Ok(ciphertext)
     }
-    fn decrypt(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, CryptographyError> {
-        let mut out = vec![0; ciphertext.len()];
 
-        let cipher = Aes256CbcDecryptor::new_from_slices(&self.key[..], &self.iv[..])?;
+    fn decrypt_keep_padding(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, CryptographyError> {
+        let cipher = Aes256CbcDecryptor::new_from_slices(&self.key, &self.iv)?;
 
-        let len = cipher.decrypt_padded_b2b::<Pkcs7>(ciphertext, &mut out)?.len();
+        Ok(cipher.decrypt_padded_vec::<NoPadding>(ciphertext)?)
+    }
 
-        out.truncate(len);
-
-        Ok(out)
+    fn remove_padding(&self, plaintext: &mut Vec<u8>) -> Result<(), CryptographyError> {
+        remove_pkcs7_padding(plaintext)
     }
 
     #[cfg(feature = "save_kdbx4")]
@@ -106,12 +131,14 @@ impl Cipher for TwofishCipher {
         Ok(ciphertext)
     }
 
-    fn decrypt(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, CryptographyError> {
+    fn decrypt_keep_padding(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, CryptographyError> {
         let cipher = TwofishCbcDecryptor::new_from_slices(&self.key, &self.iv)?;
 
-        let mut buf = ciphertext.to_vec();
-        cipher.decrypt_padded::<twofish::cipher::block_padding::Pkcs7>(&mut buf)?;
-        Ok(buf)
+        Ok(cipher.decrypt_padded_vec::<NoPadding>(ciphertext)?)
+    }
+
+    fn remove_padding(&self, plaintext: &mut Vec<u8>) -> Result<(), CryptographyError> {
+        remove_pkcs7_padding(plaintext)
     }
 
     #[cfg(feature = "save_kdbx4")]
@@ -147,7 +174,7 @@ impl Cipher for Salsa20Cipher {
         self.cipher.apply_keystream(&mut buffer);
         Ok(buffer)
     }
-    fn decrypt(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, CryptographyError> {
+    fn decrypt_keep_padding(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, CryptographyError> {
         let mut buffer = Vec::from(ciphertext);
         self.cipher.apply_keystream(&mut buffer);
         Ok(buffer)
@@ -202,7 +229,7 @@ impl Cipher for ChaCha20Cipher {
         self.cipher.apply_keystream(&mut buffer);
         Ok(buffer)
     }
-    fn decrypt(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, CryptographyError> {
+    fn decrypt_keep_padding(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, CryptographyError> {
         let mut buffer = Vec::from(ciphertext);
         self.cipher.apply_keystream(&mut buffer);
         Ok(buffer)
@@ -230,7 +257,7 @@ impl Cipher for PlainCipher {
     fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, CryptographyError> {
         Ok(Vec::from(plaintext))
     }
-    fn decrypt(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, CryptographyError> {
+    fn decrypt_keep_padding(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, CryptographyError> {
         Ok(Vec::from(ciphertext))
     }
 
@@ -242,5 +269,28 @@ impl Cipher for PlainCipher {
     #[cfg(feature = "save_kdbx4")]
     fn key_size() -> usize {
         1
+    }
+}
+
+#[cfg(all(test, feature = "save_kdbx4"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn block_ciphers_remove_padding() -> Result<(), CryptographyError> {
+        let ciphers: [Box<dyn Cipher>; 2] = [
+            Box::new(AES256Cipher::new(&[1; 32], &[2; 16])?),
+            Box::new(TwofishCipher::new(&[1; 32], &[2; 16])?),
+        ];
+
+        for mut cipher in ciphers {
+            for len in [0, 1, 15, 16, 17, 32] {
+                let plaintext = vec![3; len];
+                let ciphertext = cipher.encrypt(&plaintext)?;
+                assert_eq!(cipher.decrypt(&ciphertext)?, plaintext);
+            }
+        }
+
+        Ok(())
     }
 }
