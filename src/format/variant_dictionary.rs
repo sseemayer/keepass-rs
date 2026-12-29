@@ -65,37 +65,71 @@ impl VariantDictionary {
 
         while pos + 9 < buffer.len() {
             let value_type = *buffer.get(pos).ok_or(VariantDictionaryError::UnexpectedEof)?;
-            pos += 1;
+            pos = pos.checked_add(1).ok_or(VariantDictionaryError::UnexpectedEof)?;
 
+            let key_len_end = pos.checked_add(4).ok_or(VariantDictionaryError::UnexpectedEof)?;
             let key_length = buffer
-                .get(pos..(pos + 4))
+                .get(pos..key_len_end)
                 .ok_or(VariantDictionaryError::UnexpectedEof)?;
             let key_length = LittleEndian::read_u32(key_length) as usize;
-            pos += 4;
+            pos = key_len_end;
 
+            let key_end = pos
+                .checked_add(key_length)
+                .ok_or(VariantDictionaryError::UnexpectedEof)?;
             let key = buffer
-                .get(pos..(pos + key_length))
+                .get(pos..key_end)
                 .ok_or(VariantDictionaryError::UnexpectedEof)?;
             let key = String::from_utf8_lossy(key).to_string();
-            pos += key_length;
+            pos = key_end;
 
+            let val_len_end = pos.checked_add(4).ok_or(VariantDictionaryError::UnexpectedEof)?;
             let value_length = buffer
-                .get(pos..(pos + 4))
+                .get(pos..val_len_end)
                 .ok_or(VariantDictionaryError::UnexpectedEof)?;
             let value_length = LittleEndian::read_u32(value_length) as usize;
-            pos += 4;
+            pos = val_len_end;
 
-            let value_buffer = buffer
-                .get(pos..(pos + value_length))
+            let val_end = pos
+                .checked_add(value_length)
                 .ok_or(VariantDictionaryError::UnexpectedEof)?;
-            pos += value_length;
+            let value_buffer = buffer
+                .get(pos..val_end)
+                .ok_or(VariantDictionaryError::UnexpectedEof)?;
+            pos = val_end;
+
+            let check_len = |expected: usize| -> Result<(), VariantDictionaryError> {
+                if value_buffer.len() != expected {
+                    return Err(VariantDictionaryError::InvalidValueLength {
+                        key: key.clone(),
+                        expected,
+                        actual: value_buffer.len(),
+                    });
+                }
+                Ok(())
+            };
 
             let value = match value_type {
-                U32_TYPE_ID => VariantDictionaryValue::UInt32(LittleEndian::read_u32(value_buffer)),
-                U64_TYPE_ID => VariantDictionaryValue::UInt64(LittleEndian::read_u64(value_buffer)),
-                BOOL_TYPE_ID => VariantDictionaryValue::Bool(value_buffer != [0]),
-                I32_TYPE_ID => VariantDictionaryValue::Int32(LittleEndian::read_i32(value_buffer)),
-                I64_TYPE_ID => VariantDictionaryValue::Int64(LittleEndian::read_i64(value_buffer)),
+                U32_TYPE_ID => {
+                    check_len(4)?;
+                    VariantDictionaryValue::UInt32(LittleEndian::read_u32(value_buffer))
+                }
+                U64_TYPE_ID => {
+                    check_len(8)?;
+                    VariantDictionaryValue::UInt64(LittleEndian::read_u64(value_buffer))
+                }
+                BOOL_TYPE_ID => {
+                    check_len(1)?;
+                    VariantDictionaryValue::Bool(value_buffer != [0])
+                }
+                I32_TYPE_ID => {
+                    check_len(4)?;
+                    VariantDictionaryValue::Int32(LittleEndian::read_i32(value_buffer))
+                }
+                I64_TYPE_ID => {
+                    check_len(8)?;
+                    VariantDictionaryValue::Int64(LittleEndian::read_i64(value_buffer))
+                }
                 STR_TYPE_ID => {
                     VariantDictionaryValue::String(String::from_utf8_lossy(value_buffer).to_string())
                 }
@@ -105,6 +139,9 @@ impl VariantDictionary {
                 }
             };
 
+            if data.contains_key(&key) {
+                return Err(VariantDictionaryError::DuplicateKey { key });
+            }
             data.insert(key, value);
         }
 
@@ -362,6 +399,24 @@ pub enum VariantDictionaryError {
         key: String,
     },
 
+    /// A duplicate key was encountered in the VariantDictionary.
+    #[error("Duplicate key: {}", key)]
+    DuplicateKey {
+        /// The duplicated key name
+        key: String,
+    },
+
+    /// A fixed-size scalar value did not have the expected byte length.
+    #[error("Invalid value length for key {}: expected {}, got {}", key, expected, actual)]
+    InvalidValueLength {
+        /// The name of the key with the malformed value
+        key: String,
+        /// The expected byte length
+        expected: usize,
+        /// The actual byte length in the input
+        actual: usize,
+    },
+
     /// The VariantDictionary did not end with a null byte (0x00) as expected.
     #[error("VariantDictionary did not end with null byte, when it should")]
     NotTerminated,
@@ -466,5 +521,39 @@ mod variant_dictionary_tests {
 
         let vd_parsed = VariantDictionary::parse(&vd_data).unwrap();
         assert_eq!(vd_parsed, vd);
+    }
+
+    #[test]
+    fn rejects_duplicate_keys_and_invalid_scalar_lengths() {
+        // Duplicate key "M" (u64=8192 then u64=999999)
+        let mut dup = vec![0x00, 0x01];
+        for val in [8192u64, 999_999u64] {
+            dup.push(U64_TYPE_ID);
+            dup.extend_from_slice(&1u32.to_le_bytes());
+            dup.push(b'M');
+            dup.extend_from_slice(&8u32.to_le_bytes());
+            dup.extend_from_slice(&val.to_le_bytes());
+        }
+        dup.push(VARIANT_DICTIONARY_END);
+        assert!(matches!(
+            VariantDictionary::parse(&dup),
+            Err(VariantDictionaryError::DuplicateKey { ref key }) if key == "M"
+        ));
+
+        // Truncated scalar u64 value (only 2 bytes instead of 8) must error, not panic
+        let mut short_u64 = vec![0x00, 0x01, U64_TYPE_ID];
+        short_u64.extend_from_slice(&1u32.to_le_bytes());
+        short_u64.push(b'M');
+        short_u64.extend_from_slice(&2u32.to_le_bytes());
+        short_u64.extend_from_slice(&[0x01, 0x02]);
+        short_u64.push(VARIANT_DICTIONARY_END);
+        assert!(matches!(
+            VariantDictionary::parse(&short_u64),
+            Err(VariantDictionaryError::InvalidValueLength {
+                expected: 8,
+                actual: 2,
+                ..
+            })
+        ));
     }
 }

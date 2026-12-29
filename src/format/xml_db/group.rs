@@ -82,7 +82,13 @@ impl Group {
         mut target: crate::db::GroupMut<'_>,
         attachments: &HashMap<crate::db::AttachmentId, crate::db::Attachment>,
         custom_icons: &HashMap<crate::db::CustomIconId, crate::db::CustomIcon>,
-    ) -> Result<(), UnprotectError> {
+        depth: usize,
+    ) -> Result<(), crate::format::xml_db::ParseXmlError> {
+        if depth > crate::format::xml_db::MAX_GROUP_DEPTH {
+            return Err(crate::format::xml_db::ParseXmlError::MaxDepthExceeded(
+                crate::format::xml_db::MAX_GROUP_DEPTH,
+            ));
+        }
         target.name = self.name;
         target.notes = self.notes;
         target.tags = self.tags.as_deref().map(split_tags).unwrap_or_default();
@@ -112,11 +118,15 @@ impl Group {
         for child in self.children {
             match child {
                 GroupOrEntry::Group(g) => {
-                    let new_group = target.add_group_with_id(GroupId::from_uuid(g.uuid.0))?;
-                    g.xml_to_db_handle(new_group, attachments, custom_icons)?;
+                    let new_group = target
+                        .add_group_with_id(GroupId::from_uuid(g.uuid.0))
+                        .map_err(UnprotectError::from)?;
+                    g.xml_to_db_handle(new_group, attachments, custom_icons, depth + 1)?;
                 }
                 GroupOrEntry::Entry(e) => {
-                    let new_entry = target.add_entry_with_id(EntryId::from_uuid(e.uuid.0))?;
+                    let new_entry = target
+                        .add_entry_with_id(EntryId::from_uuid(e.uuid.0))
+                        .map_err(UnprotectError::from)?;
                     e.xml_to_db_handle(new_entry, attachments, custom_icons)?;
                 }
             }
