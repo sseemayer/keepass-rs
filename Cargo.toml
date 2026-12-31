@@ -28,9 +28,10 @@ serialization = ["serde_json", "chrono/serde"]
 totp = ["totp-lite", "url", "base32"]
 save_kdbx4 = ["getrandom"]
 challenge_response = ["sha1", "dep:challenge_response"]
+parallel-argon2 = ["argon2/parallel"]
 _merge = []
 
-default = []
+default = ["parallel-argon2"]
 
 [dependencies]
 thiserror = "2"
@@ -50,7 +51,7 @@ chrono = { version = "0.4.23", default-features = false, features = [
 ] }
 
 # cryptography
-rust-argon2 = "3.0"
+argon2 = "0.6.0"
 sha1 = { version = "0.11", optional = true }
 sha2 = "0.11"
 aes = "0.9"

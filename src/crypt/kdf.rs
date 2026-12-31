@@ -1,6 +1,7 @@
 use std::convert::TryInto;
 
 use aes::Aes256;
+use argon2::Argon2;
 use cipher::{BlockCipherEncrypt, KeyInit};
 use hybrid_array::{typenum::U32, Array as GenericArray};
 use sha2::{Digest, Sha256};
@@ -52,12 +53,12 @@ impl Kdf for AesKdf {
 }
 
 pub struct Argon2Kdf {
-    pub memory: u64,
+    pub memory: u32,
     pub salt: Vec<u8>,
-    pub iterations: u64,
+    pub iterations: u32,
     pub parallelism: u32,
     pub version: argon2::Version,
-    pub variant: argon2::Variant,
+    pub algorithm: argon2::Algorithm,
 }
 
 impl Kdf for Argon2Kdf {
@@ -65,26 +66,17 @@ impl Kdf for Argon2Kdf {
         &self,
         composite_key: &GenericArray<u8, U32>,
     ) -> Result<GenericArray<u8, U32>, CryptographyError> {
-        // Disable Argon2 multithreading on wasm32 targets to avoid panics on platforms without thread support.
-        let thread_mode = if cfg!(target_arch = "wasm32") {
-            argon2::ThreadMode::Sequential
-        } else {
-            argon2::ThreadMode::Parallel
-        };
+        let params = argon2::Params::new(
+            self.memory / 1024,
+            self.iterations,
+            self.parallelism,
+            None, // defaults to 32
+        )?;
 
-        let config = argon2::Config {
-            thread_mode,
-            ad: &[],
-            hash_length: 32,
-            lanes: self.parallelism,
-            mem_cost: (self.memory / 1024) as u32,
-            secret: &[],
-            time_cost: self.iterations as u32,
-            variant: self.variant,
-            version: self.version,
-        };
+        let argon2 = Argon2::new(self.algorithm, self.version, params);
 
-        let key = argon2::hash_raw(composite_key, &self.salt, &config)?;
+        let mut key = vec![0; 32];
+        argon2.hash_password_into(composite_key, &self.salt, &mut key)?;
 
         key.as_slice()
             .try_into()
@@ -94,7 +86,7 @@ impl Kdf for Argon2Kdf {
 
 #[cfg(test)]
 mod tests {
-    use argon2::{hash_raw, Config, ThreadMode, Variant, Version};
+    use argon2::{Algorithm, Argon2, Params, Version};
     use hybrid_array::{typenum::U32, Array as GenericArray};
 
     use super::{Argon2Kdf, Kdf};
@@ -103,32 +95,25 @@ mod tests {
     fn argon2_memory_is_interpreted_as_bytes() {
         let composite_key = GenericArray::<u8, U32>::from([7_u8; 32]);
         let salt = vec![9_u8; 32];
+
+        let params = Params::new(
+            64, // 64 KiB
+            1, 1, None, // defaults to 32
+        )
+        .unwrap();
+        let kdf = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+        let mut expected = vec![0_u8; 32];
+        kdf.hash_password_into(&composite_key, &salt, &mut expected)
+            .unwrap();
+
         let kdf = Argon2Kdf {
-            memory: 64 * 1024,
-            salt: salt.clone(),
+            memory: 64 * 1024, // 64 KiB, expressed in bytes by KdfConfig
+            salt,
             iterations: 1,
             parallelism: 1,
-            version: Version::Version13,
-            variant: Variant::Argon2id,
+            version: Version::V0x13,
+            algorithm: Algorithm::Argon2id,
         };
-
-        let expected = hash_raw(
-            &composite_key,
-            &salt,
-            &Config {
-                thread_mode: ThreadMode::Parallel,
-                ad: &[],
-                hash_length: 32,
-                lanes: 1,
-                mem_cost: 64,
-                secret: &[],
-                time_cost: 1,
-                variant: Variant::Argon2id,
-                version: Version::Version13,
-            },
-        )
-        .expect("argon2 test vector should derive successfully");
-
         let actual = kdf
             .transform_key(&composite_key)
             .expect("argon2 kdf should derive successfully");
