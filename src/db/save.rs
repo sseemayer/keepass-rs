@@ -40,6 +40,80 @@ impl Database {
             DatabaseVersion::KDB4(_) => dump_kdbx4(self, &key, destination),
         }
     }
+
+    /// Saves the database to a file at the specified destination path, using the provided key for
+    /// encryption.
+    ///
+    /// On native targets, the destination is replaced only after the database has been successfully
+    /// serialized and written to a temporary file. An existing destination must be a writable file;
+    /// symbolic links to existing files are followed and preserved.
+    pub fn save_to_file<P: AsRef<std::path::Path>>(
+        &self,
+        destination: P,
+        key: DatabaseKey,
+    ) -> Result<(), DatabaseSaveError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use std::{fs, io, path::Path};
+            use tempfile::NamedTempFile;
+
+            let destination = destination.as_ref();
+            let (destination, metadata) = match fs::canonicalize(destination) {
+                Ok(destination) => {
+                    let metadata = fs::metadata(&destination)?;
+                    if !metadata.is_file() {
+                        return Err(DatabaseSaveError::Io(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("{} is not a file", destination.display()),
+                        )));
+                    }
+                    if metadata.permissions().readonly() {
+                        return Err(DatabaseSaveError::Io(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!("{} is read-only", destination.display()),
+                        )));
+                    }
+                    (destination, Some(metadata))
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    if fs::symlink_metadata(destination).is_ok() {
+                        return Err(DatabaseSaveError::Io(io::Error::new(
+                            io::ErrorKind::NotFound,
+                            format!("{} links to a missing file", destination.display()),
+                        )));
+                    }
+                    (destination.to_path_buf(), None)
+                }
+                Err(error) => return Err(error.into()),
+            };
+
+            let mut temporary = NamedTempFile::new_in(destination.parent().unwrap_or(Path::new(".")))?;
+            self.save(temporary.as_file_mut(), key)?;
+
+            if let Some(metadata) = metadata {
+                // The permissions only mean the same with the same owner and group.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    std::os::unix::fs::fchown(temporary.as_file(), Some(metadata.uid()), Some(metadata.gid()))?;
+                }
+                temporary.as_file().set_permissions(metadata.permissions())?;
+            }
+            temporary.as_file().sync_all()?;
+            temporary
+                .persist(&destination)
+                .map_err(|error| DatabaseSaveError::Io(error.error))?;
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            let mut buffer = Vec::new();
+            self.save(&mut buffer, key)?;
+            std::fs::write(destination, buffer)?;
+        }
+
+        Ok(())
+    }
 }
 
 /// Error returned when a database cannot be upgraded to the current version.
@@ -149,5 +223,85 @@ mod tests {
         assert_eq!(error.from_version, DatabaseVersion::KDB3(1));
         assert_eq!(error.to_version, CURRENT_TARGET_DATABASE_VERSION);
         assert_eq!(db.config.version, DatabaseVersion::KDB3(1));
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[allow(clippy::unwrap_used)]
+mod save_to_file_tests {
+    use std::{fs, fs::File};
+
+    use super::*;
+
+    fn database() -> (Database, DatabaseKey) {
+        let mut db = Database::new();
+        db.meta.database_name = Some("rewritten".to_string());
+        (db, DatabaseKey::new().with_password("demopass"))
+    }
+
+    #[test]
+    fn failed_save_leaves_output_untouched() {
+        let (mut db, key) = database();
+        db.config.version = DatabaseVersion::KDB3(1);
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("out.kdbx");
+        fs::write(&destination, b"previous contents").unwrap();
+
+        assert!(db.save_to_file(&destination, key).is_err());
+
+        assert_eq!(fs::read(&destination).unwrap(), b"previous contents");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn save_to_file_replaces_output() {
+        let (db, key) = database();
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("out.kdbx");
+        fs::write(&destination, b"previous contents").unwrap();
+
+        db.save_to_file(&destination, key.clone()).unwrap();
+
+        let saved = Database::open(&mut File::open(&destination).unwrap(), key).unwrap();
+        assert_eq!(saved.meta.database_name.as_deref(), Some("rewritten"));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn refuses_an_output_it_cannot_write() {
+        let (db, key) = database();
+        let dir = tempfile::tempdir().unwrap();
+        assert!(db.save_to_file(dir.path(), key.clone()).is_err());
+
+        let destination = dir.path().join("out.kdbx");
+        fs::write(&destination, b"previous contents").unwrap();
+        let mut permissions = fs::metadata(&destination).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&destination, permissions).unwrap();
+
+        assert!(db.save_to_file(&destination, key).is_err());
+        assert_eq!(fs::read(&destination).unwrap(), b"previous contents");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keeps_permissions_and_symbolic_links() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let (db, key) = database();
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.kdbx");
+        let link = dir.path().join("link.kdbx");
+        fs::write(&target, b"previous contents").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+        symlink(&target, &link).unwrap();
+
+        db.save_to_file(&link, key.clone()).unwrap();
+
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o640);
+        let saved = Database::open(&mut File::open(&target).unwrap(), key).unwrap();
+        assert_eq!(saved.meta.database_name.as_deref(), Some("rewritten"));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 }

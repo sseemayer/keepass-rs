@@ -22,7 +22,8 @@ pub fn run(args: Args) -> Result<()> {
         .clone()
         .with_hmac_sha1_secret_from_prompt("HMAC-SHA1 secret: ")?;
     let db = Database::open(&mut source, key)?;
-    db.save(&mut File::create(args.out_kdbx)?, key_without_yubikey)?;
+    drop(source);
+    db.save_to_file(args.out_kdbx, key_without_yubikey)?;
     println!("Yubikey was removed from the database key.");
     Ok(())
 }
