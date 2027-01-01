@@ -3,8 +3,6 @@ use keepass::{
     db::{fields, Database},
     DatabaseKey,
 };
-use std::fs::File;
-
 #[allow(clippy::unwrap_used)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut db = Database::new();
@@ -62,10 +60,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .move_to(root_id)?;
 
     #[cfg(feature = "save_kdbx4")]
-    db.save(
-        &mut File::create("demo.kdbx")?,
-        DatabaseKey::new().with_password("demopass"),
-    )?;
+    db.save_to_file("demo.kdbx", DatabaseKey::new().with_password("demopass"))?;
 
     Ok(())
 }

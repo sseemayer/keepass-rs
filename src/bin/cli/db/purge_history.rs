@@ -26,6 +26,7 @@ pub fn run(args: Args) -> Result<()> {
         }
         entry.history = None;
     });
-    db.save(&mut File::options().write(true).open(args.in_kdbx)?, key)?;
+    drop(source);
+    db.save_to_file(args.in_kdbx, key)?;
     Ok(())
 }

@@ -26,7 +26,7 @@ include = [
 utilities = ["anyhow", "clap", "rpassword", "serialization", "totp"]
 serialization = ["serde_json", "jiff/serde"]
 totp = ["base32", "sha1", "url"]
-save_kdbx4 = ["getrandom"]
+save_kdbx4 = ["getrandom", "dep:tempfile"]
 challenge_response = ["sha1", "dep:challenge_response"]
 parallel-argon2 = ["argon2/parallel"]
 _merge = []
@@ -78,6 +78,9 @@ serde_json = { version = "1", optional = true }
 # dependencies for totp (enabled by "totp" feature)
 url = { version = "2.2", optional = true }
 base32 = { version = "1", optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tempfile = { version = "3", optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 # rustfmt is only needed for native targets; compiling it (and its syntex_*) for

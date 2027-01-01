@@ -19,6 +19,9 @@ pub fn run(args: Args) -> Result<()> {
     let mut source = File::open(args.in_kdbx)?;
     let key = args.key.key()?;
     let db = Database::open(&mut source, key.clone())?;
-    db.save(&mut File::create(args.out_kdbx)?, key)?;
+    // On Windows, an open handle to the input keeps it from being replaced when it's also the output.
+    drop(source);
+
+    db.save_to_file(&args.out_kdbx, key)?;
     Ok(())
 }
