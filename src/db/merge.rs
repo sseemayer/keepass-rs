@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use chrono::NaiveDateTime;
+use jiff::civil::DateTime;
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -82,7 +82,7 @@ pub struct MergeEvent {
 pub enum MergeError {
     /// An entry has two history items sharing the same timestamp, so their order is ambiguous.
     #[error("Found history entries with the same timestamp ({0}) for entry {1}.")]
-    DuplicateHistoryEntries(NaiveDateTime, EntryId),
+    DuplicateHistoryEntries(DateTime, EntryId),
 
     /// A group could not be moved to its merged location.
     #[error(transparent)]
@@ -135,7 +135,7 @@ impl Database {
 }
 
 /// Whether an object deleted at `deletion_time` was changed afterwards, at `update_time`.
-fn updated_after_deletion(deletion_time: Option<NaiveDateTime>, update_time: Option<NaiveDateTime>) -> bool {
+fn updated_after_deletion(deletion_time: Option<DateTime>, update_time: Option<DateTime>) -> bool {
     match (deletion_time, update_time) {
         (Some(deletion_time), Some(update_time)) => update_time > deletion_time,
         (None, Some(_)) => true,
@@ -143,14 +143,14 @@ fn updated_after_deletion(deletion_time: Option<NaiveDateTime>, update_time: Opt
     }
 }
 
-fn group_last_update(group: &Group) -> Option<NaiveDateTime> {
+fn group_last_update(group: &Group) -> Option<DateTime> {
     group.times.last_modification.max(group.times.location_changed)
 }
 
 fn deleted_group_times<'a>(
     groups: impl IntoIterator<Item = &'a GroupId>,
     db: &Database,
-) -> HashMap<GroupId, Option<NaiveDateTime>> {
+) -> HashMap<GroupId, Option<DateTime>> {
     groups
         .into_iter()
         .filter_map(|id| Some((*id, *db.deleted_objects.get(&id.uuid())?)))
@@ -367,11 +367,11 @@ fn merge_groups(dest_db: &mut Database, source_db: &Database, log: &mut MergeLog
 /// Pruning runs bottom-up so an entirely unused deleted subtree is removed as a whole.
 fn prune_deleted_groups(
     dest_db: &mut Database,
-    provisionally_restored: &HashMap<GroupId, Option<NaiveDateTime>>,
-    deleted_in_source: &HashMap<GroupId, Option<NaiveDateTime>>,
+    provisionally_restored: &HashMap<GroupId, Option<DateTime>>,
+    deleted_in_source: &HashMap<GroupId, Option<DateTime>>,
     log: &mut MergeLog,
 ) {
-    let mut prunable: Vec<(GroupId, Option<NaiveDateTime>)> = provisionally_restored
+    let mut prunable: Vec<(GroupId, Option<DateTime>)> = provisionally_restored
         .iter()
         .chain(deleted_in_source)
         .filter(|(id, deletion_time)| {
@@ -1139,7 +1139,7 @@ fn merge_deleted_objects(dest_db: &mut Database, source_db: &Database, log: &mut
 }
 
 /// Whether deletion time `a` is known and earlier than `b`, or `b` is unknown.
-fn is_earlier(a: Option<NaiveDateTime>, b: Option<NaiveDateTime>) -> bool {
+fn is_earlier(a: Option<DateTime>, b: Option<DateTime>) -> bool {
     match (a, b) {
         (Some(a), Some(b)) => a < b,
         (Some(_), None) => true,
@@ -1192,6 +1192,8 @@ fn have_entry_contents_diverged(a: &Entry, b: &Entry) -> bool {
 #[cfg(test)]
 mod merge_tests {
     use std::collections::BTreeMap;
+
+    use jiff::civil::DateTime;
 
     use uuid::{uuid, Uuid};
 
@@ -1258,7 +1260,7 @@ mod merge_tests {
     }
 
     fn assert_history_ordered(history: &History) {
-        let mut last_modification_time: Option<&chrono::NaiveDateTime> = None;
+        let mut last_modification_time: Option<&DateTime> = None;
         for entry in &history.entries {
             if last_modification_time.is_none() {
                 last_modification_time = entry.times.last_modification.as_ref();
@@ -2923,8 +2925,8 @@ mod merge_tests {
     }
 
     /// A fixed point in time, `secs` seconds after the epoch.
-    fn at(secs: i64) -> chrono::NaiveDateTime {
-        chrono::DateTime::from_timestamp(secs, 0).unwrap().naive_utc()
+    fn at(secs: i64) -> DateTime {
+        Times::epoch() + jiff::SignedDuration::from_secs(secs)
     }
 
     fn meta_events(log: &MergeLog) -> Vec<MetaField> {
@@ -2937,7 +2939,7 @@ mod merge_tests {
             .collect()
     }
 
-    fn custom_data_item(value: &str, last_modification_time: Option<chrono::NaiveDateTime>) -> CustomDataItem {
+    fn custom_data_item(value: &str, last_modification_time: Option<DateTime>) -> CustomDataItem {
         CustomDataItem {
             value: Some(CustomDataValue::String(value.to_string())),
             last_modification_time,
@@ -3187,12 +3189,12 @@ mod merge_tests {
 
     /// A point in time `secs` seconds from now, later than any timestamp in a database made by
     /// `create_test_database`.
-    fn later(secs: i64) -> chrono::NaiveDateTime {
-        Times::now() + chrono::TimeDelta::seconds(secs)
+    fn later(secs: i64) -> DateTime {
+        Times::now() + jiff::SignedDuration::from_secs(secs)
     }
 
     /// Set the time of every deletion recorded in `db`.
-    fn set_deletion_times(db: &mut Database, time: chrono::NaiveDateTime) {
+    fn set_deletion_times(db: &mut Database, time: DateTime) {
         for deletion_time in db.deleted_objects.values_mut() {
             *deletion_time = Some(time);
         }
