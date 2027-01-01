@@ -157,9 +157,12 @@ impl std::str::FromStr for TOTP {
         // Base32 is case-insensitive; providers also hand out lowercase or space-grouped secrets.
         secret.retain(|c| !c.is_whitespace());
         secret.make_ascii_uppercase();
+        // RFC4648 decoding requires padded input, while TOTP providers commonly omit padding.
+        while secret.len() % 8 != 0 {
+            secret.push('=');
+        }
 
-        let secret =
-            base32::decode(base32::Alphabet::Rfc4648 { padding: true }, &secret).ok_or(TOTPError::Base32)?;
+        let secret = base32::RFC4648.decode(&secret).map_err(|_| TOTPError::Base32)?;
 
         Ok(Self {
             label,
@@ -257,7 +260,7 @@ impl TOTP {
 
     /// Get the base32-encoded secret key for this TOTP.
     pub fn get_secret(&self) -> String {
-        base32::encode(base32::Alphabet::Rfc4648 { padding: true }, &self.secret)
+        base32::RFC4648.encode(&self.secret)
     }
 }
 
