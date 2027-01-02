@@ -672,6 +672,33 @@ fn merge_entries(dest_db: &mut Database, source_db: &Database, log: &mut MergeLo
 
         if dest_last_modification == source_last_modification {
             if !have_entry_contents_diverged(&dest_entry, &source_entry) {
+                // Both sides hold the same version, but the source's history can have versions
+                // the destination's lacks. A move files the current version in the history too:
+                // that is not an older version, so it is left out.
+                let current = dest_entry.clone();
+                let mut merged_history = current.history.clone().unwrap_or_default();
+                let mut added = false;
+                for version in source_entry.history.iter().flat_map(|history| &history.entries) {
+                    let is_known = merged_history
+                        .entries
+                        .iter()
+                        .chain([&current])
+                        .any(|known| is_same_version(dest_db, known, version));
+                    if !is_known {
+                        added |= insert_into_history(&mut merged_history, version, log)?;
+                    }
+                }
+                if added {
+                    #[allow(clippy::unwrap_used)] // id is guaranteed to exist in both dest and source
+                    let mut dest_entry = dest_db.entry_mut(id).unwrap();
+                    dest_entry.history = Some(merged_history);
+                    attachment_ids.extend(dest_db.entry_attachment_ids(id));
+                    dest_db.sync_attachment_refs(id, attachment_ids);
+                    log.events.push(MergeEvent {
+                        target: MergeEventTarget::Entry(id),
+                        event_type: MergeEventType::Updated,
+                    });
+                }
                 continue;
             }
             // Both sides changed the entry within the same second (timestamps have no finer
@@ -747,6 +774,32 @@ fn merge_entries(dest_db: &mut Database, source_db: &Database, log: &mut MergeLo
     attachments.drop_unused(dest_db);
 
     Ok(())
+}
+
+/// Whether two entry versions in `db` have the same modification time and contents.
+///
+/// Attachments are compared by their data: the same file can be stored under several IDs, and
+/// which one an imported version gets can change each time the database is opened.
+fn is_same_version(db: &Database, a: &Entry, b: &Entry) -> bool {
+    // `merge_history` files versions without a time under the epoch
+    let time = |entry: &Entry| entry.times.last_modification.unwrap_or_else(Times::epoch);
+    if time(a) != time(b) || a.attachments.len() != b.attachments.len() {
+        return false;
+    }
+
+    let data = |id: &AttachmentId| db.attachments.get(id).map(|attachment| &attachment.data);
+    let same_attachments = a.attachments.iter().all(|(name, a_id)| {
+        b.attachments
+            .get(name)
+            .is_some_and(|b_id| data(a_id) == data(b_id))
+    });
+    if !same_attachments {
+        return false;
+    }
+
+    let mut b = b.clone();
+    b.attachments = a.attachments.clone();
+    !have_entry_contents_diverged(a, &b)
 }
 
 /// Insert `entry` into `history` in modification-time order unless an entry with the same
@@ -3455,6 +3508,55 @@ mod merge_tests {
         assert_history_ordered(&history);
         let titles: Vec<_> = history.entries.iter().map(|e| e.get(fields::TITLE)).collect();
         assert_eq!(titles, [Some("first change"), Some("entry1")]);
+    }
+
+    /// Test that versions only one side has in its history are kept when both sides end on the
+    /// same version, and that merging back and forth files them only once.
+    #[test]
+    fn test_same_version_merges_histories() {
+        let mut destination_db = create_test_database();
+        let mut source_db = destination_db.clone();
+
+        // each side tries another title and goes back, all within the same second
+        let time = Some(later(10));
+        for (db, tried) in [
+            (&mut destination_db, "tried in dest"),
+            (&mut source_db, "tried in source"),
+        ] {
+            for title in [tried, "entry1"] {
+                let mut entry = db.entry_mut(ENTRY1_ID).unwrap();
+                entry.edit_tracking(|e| e.set_unprotected(fields::TITLE, title));
+                entry.times.last_modification = time;
+            }
+        }
+
+        let merged_db = merge_both_ways(&destination_db, &source_db);
+        let entry = merged_db.entry(ENTRY1_ID).unwrap();
+        assert_eq!(entry.get(fields::TITLE), Some("entry1"));
+        let history = entry.history.clone().unwrap();
+        let titles: Vec<_> = history.entries.iter().map(|e| e.get(fields::TITLE)).collect();
+        assert_eq!(
+            titles,
+            [Some("tried in dest"), Some("tried in source"), Some("entry1")]
+        );
+    }
+
+    /// Test that history versions without a modification time are not added again by each merge.
+    #[test]
+    fn test_same_version_merges_untimed_history_once() {
+        let mut source_db = create_test_database();
+        for title in ["first", "second"] {
+            let mut entry = source_db.entry_mut(ENTRY1_ID).unwrap();
+            entry.times.last_modification = None;
+            entry.edit_tracking(|e| e.set_unprotected(fields::TITLE, title));
+        }
+        let mut destination_db = source_db.clone();
+        destination_db.entry_mut(ENTRY1_ID).unwrap().history = None;
+
+        destination_db.merge(&source_db).unwrap();
+        assert!(destination_db.merge(&source_db).unwrap().events.is_empty());
+        let history = destination_db.entry(ENTRY1_ID).unwrap().history.clone().unwrap();
+        assert_eq!(history.entries.len(), 2);
     }
 
     #[test]

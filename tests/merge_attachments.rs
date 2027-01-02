@@ -135,6 +135,99 @@ fn merging_an_unchanged_copy_adds_no_attachments() {
 }
 
 #[test]
+fn an_attachment_only_in_the_source_history_reaches_the_destination() {
+    let (mut dest, id) = base();
+    let mut source = dest.clone();
+    source.entry_mut(id).unwrap().edit_tracking(|e| {
+        e.add_attachment("tried.bin", Value::Unprotected(b"tried".to_vec()));
+    });
+    source
+        .entry_mut(id)
+        .unwrap()
+        .edit_tracking(|e| e.as_mut().remove_attachment_by_name("tried.bin"));
+    // both end on the same version
+    let end = Some(Times::now() + SignedDuration::from_secs(10));
+    dest.entry_mut(id).unwrap().times.last_modification = end;
+    source.entry_mut(id).unwrap().times.last_modification = end;
+
+    dest.merge(&source).unwrap();
+
+    let dest = reopen(&dest);
+    let entry = dest.entry(id).unwrap();
+    assert_eq!(data(&entry, "tried.bin"), None);
+    let history: Vec<_> = (0..entry.history.as_ref().unwrap().get_entries().len())
+        .map(|i| data(&entry.historical(i).unwrap(), "tried.bin"))
+        .collect();
+    assert_eq!(history, [Some(b"tried".to_vec()), None]);
+}
+
+/// Two versions from the same second can differ only in the data of a file.
+#[test]
+fn a_file_replaced_within_a_second_stays_in_the_history() {
+    let (mut dest, id) = base();
+    let mut source = dest.clone();
+    let time = dest.entry(id).unwrap().times.last_modification;
+    source.entry_mut(id).unwrap().edit_tracking(|e| {
+        e.add_attachment("key.bin", Value::Unprotected(b"tried".to_vec()));
+    });
+    source.entry_mut(id).unwrap().times.last_modification = time;
+    // both end on the same version
+    let end = Some(Times::now() + SignedDuration::from_secs(10));
+    for db in [&mut dest, &mut source] {
+        let mut entry = db.entry_mut(id).unwrap();
+        entry.edit_tracking(|e| e.as_mut().remove_attachment_by_name("key.bin"));
+        entry.times.last_modification = end;
+    }
+
+    dest.merge(&source).unwrap();
+
+    let entry = dest.entry(id).unwrap();
+    let history: Vec<_> = (0..entry.history.as_ref().unwrap().get_entries().len())
+        .map(|i| data(&entry.historical(i).unwrap(), "key.bin"))
+        .collect();
+    assert_eq!(history, [Some(b"old key".to_vec()), Some(b"tried".to_vec())]);
+}
+
+/// An attachment removed and added again is stored twice, and its ID can change each time the
+/// database is opened.
+#[test]
+fn syncing_unedited_files_does_not_grow_the_history() {
+    let (mut db, id) = base();
+    db.entry_mut(id)
+        .unwrap()
+        .edit_tracking(|e| e.as_mut().remove_attachment_by_name("key.bin"));
+    touch(&mut db, id, 10);
+    db.entry_mut(id).unwrap().edit_tracking(|e| {
+        e.add_attachment("renamed.bin", Value::Unprotected(b"old key".to_vec()));
+    });
+    touch(&mut db, id, 20);
+    let len = |db: &Database| {
+        db.entry(id)
+            .unwrap()
+            .history
+            .as_ref()
+            .unwrap()
+            .get_entries()
+            .len()
+    };
+    let start = len(&db);
+
+    let (mut local, mut remote) = (reopen(&db), reopen(&db));
+    for _ in 0..30 {
+        local.merge(&remote).unwrap();
+        local = reopen(&local);
+        remote = reopen(&local);
+    }
+
+    // one more version can be added when the IDs of the current versions differ
+    assert!(
+        len(&local) <= start + 1,
+        "{start} versions became {}",
+        len(&local)
+    );
+}
+
+#[test]
 fn an_older_source_leaves_the_destination_attachment_alone() {
     let (mut dest, id) = base();
     let mut source = dest.clone();
